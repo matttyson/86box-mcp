@@ -1,0 +1,115 @@
+"""The serial traffic trace: the SerialTrace record itself, and serial_trace / log= through the tools."""
+
+from __future__ import annotations
+
+import os
+import time
+
+import pytest
+
+from box86mcp.serialtrace import SerialTrace
+
+from conftest import make_dos_vm
+
+
+def test_trace_ring_format_and_log(tmp_path):
+    log = tmp_path / "t.log"
+    t = SerialTrace("COM1>", "<COM1", str(log), ring=3)
+    t.tx(100, b"AT\r")
+    t.rx(110, b"")                                  # empty chunks aren't events
+    t.set_lines(110, "guest", dtr=True, rts=False)
+    t.set_lines(120, "guest", dtr=True, rts=False)  # unchanged: not recorded again
+    t.rx(130, b"OK\r\n")
+    t.tx(140, b"\x02\xff")
+    rows = t.read(last=0)
+    assert len(rows) == 3 and t.count == 4 and t.dropped == 1      # the first chunk left the ring
+    assert "guest DTR=1 RTS=0" in rows[0]
+    assert rows[1].split()[0] == "130" and "<COM1 4f 4b 0d 0a  |OK..|" in rows[1]
+    assert rows[2].endswith("02 ff  |..|")
+    assert t.read(last=1, ascii=False)[0].endswith("COM1> 02 ff")
+    assert [r.split()[0] for r in t.read(last=0, since_ms=135)] == ["140"]
+    assert all("lines" not in r for r in t.read(last=0, lines=False))
+    t.close()
+    text = log.read_text().splitlines()
+    assert text[0].startswith("#") and len(text) == 5               # the file keeps every event
+    assert "COM1> 41 54 0d  |AT.|" in text[1]
+
+
+@pytest.fixture
+def server():
+    from box86mcp import server as S
+    yield S
+    try:
+        S.vm_stop()
+    except Exception:
+        pass
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pty")
+def test_serial_trace_through_a_pty_peer(tmp_path, server):
+    server.vm_start(str(make_dos_vm(tmp_path / "vm")), serial=[1])
+    assert "found" in server.wait_for_text("C:\\>", 60000)
+    log = tmp_path / "com1.log"
+    out = server.serial_attach(peer="pty", log=str(log))
+    assert f"logging to {log}" in out
+    path = server.serial_status()[0]["path"]
+    fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        server.type_text("ECHO hello trace> COM1\n")
+        server.step(500)
+        got = b""
+        for _ in range(50):
+            try:
+                got += os.read(fd, 4096)
+            except BlockingIOError:
+                pass
+            if b"hello trace" in got:
+                break
+            time.sleep(0.01)
+        assert b"hello trace" in got
+        os.write(fd, b"pong")
+        server.step(100)
+    finally:
+        os.close(fd)
+    text = server.serial_trace(last=0)
+    sent = bytes.fromhex("".join(r.split("COM1>")[1].split("|")[0] for r in text.splitlines() if " COM1> " in r))
+    assert b"hello trace\r\n" in sent                 # DOS sends a byte at a time: several chunks
+    assert "<COM1 70 6f 6e 67  |pong|" in text
+    assert "guest DTR=" in text and "peer CTS=1" in text
+    assert server.serial_status()[0]["trace"]["log"] == str(log)
+    cleared = server.serial_trace(clear=True)
+    assert "(no traffic yet)" in server.serial_trace() and "pong" in cleared
+    server.serial_attach(detach=True)
+    body = log.read_text()
+    assert "|pong|" in body and "COM1>" in body
+    with pytest.raises(ValueError, match="nothing attached"):
+        server.serial_trace()
+
+
+def test_serial_trace_on_a_link(tmp_path, server):
+    for name in ("a", "b"):
+        server._select(name)
+        server.vm_start(str(make_dos_vm(tmp_path / name)), serial=[1])
+        assert "found" in server.wait_for_text("C:\\>", 60000)
+    log = tmp_path / "link.log"
+    try:
+        assert "logging to" in server.serial_link("a", "b", wiring="none", log=str(log))
+        server._select("a")
+        server.type_text("ECHO over the cable> COM1\n")
+        server.step(500)
+        for name in ("a", "b"):                        # either end finds the link's trace
+            server._select(name)
+            text = server.serial_trace(last=0)
+            sent = bytes.fromhex("".join(r.split("a:COM1>")[1].split("|")[0]
+                                         for r in text.splitlines() if " a:COM1> " in r))
+            assert b"over the cable" in sent
+            assert "a:COM1 DTR=" in text
+        server.serial_link("a", "b", unlink=True)
+        assert "a:COM1>" in log.read_text()
+    finally:
+        for name in ("b", "a"):
+            server._select(name)
+            try:
+                server.vm_stop()
+            except Exception:
+                pass

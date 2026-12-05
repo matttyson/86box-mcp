@@ -26,6 +26,7 @@ from . import le
 from . import symbols as S
 from .gdbrsp import BREAK_KINDS, Gdb, describe_stop
 from . import serialpeers
+from . import serialtrace
 from .protocol import AutomationError
 from .vm import VM, DebuggerStopped, machine_of, prime_nvr, write_config
 
@@ -612,6 +613,7 @@ class _SerialEnd:
         self.wiring = wiring
         self.sent = 0
         self.lost = 0
+        self.trace: serialtrace.SerialTrace | None = None   # shared by both ends of a link
 
 
 # Null-modem cables between VMs' COM ports (each with serialN_device = automation).
@@ -641,10 +643,14 @@ def _pump_serial_links(states) -> None:
             continue
         auto = {a: running[a.vm_name].vm.auto, b: running[b.vm_name].vm.auto}
         out = {}
+        trace = a.trace
         for src in (a, b):
             r = auto[src].serial_out(src.port, src.next)
             src.next, src.lost = r["next"], src.lost + r["lost"]
             out[src] = r
+            if trace:
+                (trace.tx if src is a else trace.rx)(r["ms"], r["data"])
+                trace.set_lines(r["ms"], f"{src.vm_name}:COM{src.port}", dtr=r["dtr"], rts=r["rts"])
         for src, dst in ((a, b), (b, a)):
             data = src.carry + out[src]["data"]
             src.carry = b""
@@ -671,7 +677,7 @@ def _set_link_lines(auto, end: _SerialEnd, far: dict, own: dict) -> None:
 
 @tool()
 def serial_link(vm_a: str, vm_b: str, port_a: int = 1, port_b: int = 1, wiring: str = "full",
-                unlink: bool = False) -> str:
+                unlink: bool = False, log: str | None = None) -> str:
     """Join two VMs' COM ports with a null-modem cable, for serial multiplayer and file transfer
     between guests. unlink=True removes it.
 
@@ -687,6 +693,9 @@ def serial_link(vm_a: str, vm_b: str, port_a: int = 1, port_b: int = 1, wiring: 
       routines (INT 14h, so DOS's COPY to and from COM1) raise only DTR while receiving, which
       stalls the sender on a full cable.
     - "none": CTS, DSR and DCD always on.
+
+    The traffic is traced both ways: serial_trace shows the latest bytes and line changes, and log
+    (a file path) also writes every event to that file as it happens.
     """
     for name in (vm_a, vm_b):
         st = _vms.get(name)
@@ -696,6 +705,8 @@ def serial_link(vm_a: str, vm_b: str, port_a: int = 1, port_b: int = 1, wiring: 
     for link in list(_serial_links):
         if {(e.vm_name, e.port) for e in link} == key:
             _serial_links.remove(link)
+            if link[0].trace:
+                link[0].trace.close()
             if unlink:
                 return f"unlinked {vm_a} COM{port_a} and {vm_b} COM{port_b}"
     if unlink:
@@ -715,8 +726,10 @@ def serial_link(vm_a: str, vm_b: str, port_a: int = 1, port_b: int = 1, wiring: 
         end.next = state[end]["pos"]
     for end, far in (ends, ends[::-1]):
         _set_link_lines(_vms[end.vm_name].vm.auto, end, state[far], state[end])
+    ends[0].trace = ends[1].trace = serialtrace.SerialTrace(f"{vm_a}:COM{port_a}>", f"<{vm_b}:COM{port_b}", log)
     _serial_links.append(ends)
-    return f"linked {vm_a} COM{port_a} and {vm_b} COM{port_b} (null modem, {wiring} handshake)"
+    extra = f", logging to {log}" if log else ""
+    return f"linked {vm_a} COM{port_a} and {vm_b} COM{port_b} (null modem, {wiring} handshake{extra})"
 
 
 @tool()
@@ -731,10 +744,11 @@ def serial_links() -> list[dict]:
 class _PeerEnd:
     """A host-side peer on one VM's COM port, and how far the guest's output has gone to it."""
 
-    def __init__(self, peer: serialpeers.Peer, start: int):
+    def __init__(self, peer: serialpeers.Peer, start: int, trace: serialtrace.SerialTrace):
         self.peer, self.next, self.carry = peer, start, b""
         self.to_peer = self.to_guest = self.lost = 0
         self.lines: tuple | None = None
+        self.trace = trace
 
 
 _serial_peers: dict[tuple[str, int], _PeerEnd] = {}    # (VM name, port) -> its peer
@@ -750,6 +764,8 @@ def _pump_serial_peers(states) -> None:
         r = auto.serial_out(port, end.next)
         end.next, end.lost = r["next"], end.lost + r["lost"]
         end.to_peer += len(r["data"])
+        end.trace.tx(r["ms"], r["data"])
+        end.trace.set_lines(r["ms"], "guest", dtr=r["dtr"], rts=r["rts"])
         peer = end.peer
         if getattr(peer, "pending_dial", None) is not None:
             # CONNECT reports the guest UART's speed, as a modem would report the line's.
@@ -760,10 +776,13 @@ def _pump_serial_peers(states) -> None:
             taken = auto.serial_in(port, data)
             end.to_guest += taken
             end.carry = data[taken:]
+            end.trace.rx(r["ms"], data[:taken])
         lines = peer.lines().as_tuple()
         if lines != end.lines:
             auto.serial_lines(port, *lines)
             end.lines = lines
+            cts, dsr, dcd, ri = lines
+            end.trace.set_lines(r["ms"], "peer", cts=cts, dsr=dsr, dcd=dcd, ri=ri)
 
 
 def _detach_serial(name: str, port: int | None = None) -> list[str]:
@@ -772,11 +791,14 @@ def _detach_serial(name: str, port: int | None = None) -> list[str]:
     for (n, p), end in list(_serial_peers.items()):
         if n == name and port in (None, p):
             end.peer.close()
+            end.trace.close()
             del _serial_peers[(n, p)]
             gone.append(f"{end.peer.kind} on {n} COM{p}")
     for link in list(_serial_links):
         if any(e.vm_name == name and port in (None, e.port) for e in link):
             _serial_links.remove(link)
+            if link[0].trace:
+                link[0].trace.close()
             gone.append(f"link {link[0].vm_name} COM{link[0].port} - {link[1].vm_name} COM{link[1].port}")
     return gone
 
@@ -791,7 +813,7 @@ def _serial_port(port: int) -> int:
 @tool()
 def serial_attach(port: int = 1, peer: str = "modem", dial: dict[str, str] | None = None,
                   default: str | None = None, address: str = "127.0.0.1:0", link: str | None = None,
-                  detach: bool = False) -> str:
+                  detach: bool = False, log: str | None = None) -> str:
     """Put a device on the host side of one of the VM's COM ports (started with vm_start(serial=[port])).
 
     peer:
@@ -807,6 +829,9 @@ def serial_attach(port: int = 1, peer: str = "modem", dial: dict[str, str] | Non
     - "pty": a pseudo-terminal (POSIX) a host program opens, e.g. `minicom -D <path>`; link makes a
       symlink to it at that path.
     detach=True removes whatever is on the port (a peer or a serial_link).
+    The traffic is traced both ways, with DTR/RTS and CTS/DSR/DCD/RI changes: serial_trace shows the
+    latest events, and log (a file path) also writes every event to that file as it happens, with
+    emulated ms, host seconds, direction, hex and ASCII. Use it to debug a serial protocol.
 
     Bytes move every lockstep quantum (10 ms of emulated time) while the VM runs, held or not; a VM
     with a peer steps in quanta so traffic flows during step and the wait tools too. The far end runs
@@ -831,14 +856,15 @@ def serial_attach(port: int = 1, peer: str = "modem", dial: dict[str, str] | Non
     else:
         raise ValueError("peer must be modem, tcp or pty")
     v = vm()
-    _serial_peers[(name, port)] = _PeerEnd(p, v.auto.serial_out(port, 0, 1)["pos"])
+    trace = serialtrace.SerialTrace(f"COM{port}>", f"<COM{port}", log)
+    _serial_peers[(name, port)] = _PeerEnd(p, v.auto.serial_out(port, 0, 1)["pos"], trace)
     v.auto.serial_lines(port, *p.lines().as_tuple())
     _ensure_serial_pump_thread()
     d = p.describe()
     where = {"modem": lambda: f"dialling {default or 'nothing by default'}" + (f", numbers {dial}" if dial else ""),
              "tcp": lambda: f"listening on {d['address']}",
              "pty": lambda: f"at {d['path']}" + (f" (link {link})" if link else "")}[peer]()
-    return f"{peer} on {name} COM{port}, {where}"
+    return f"{peer} on {name} COM{port}, {where}" + (f", logging to {log}" if log else "")
 
 
 @tool()
@@ -848,8 +874,40 @@ def serial_status() -> list[dict]:
     out = []
     for (name, port), end in _serial_peers.items():
         out.append({"vm": name, "port": port, **end.peer.describe(), "to_peer": end.to_peer,
-                    "to_guest": end.to_guest, "lost": end.lost, "waiting": len(end.carry)})
+                    "to_guest": end.to_guest, "lost": end.lost, "waiting": len(end.carry),
+                    "trace": end.trace.describe()})
     return out + [{"link": l["a"] + " - " + l["b"], **l} for l in serial_links()]
+
+
+@tool()
+def serial_trace(port: int = 1, last: int = 40, since_ms: int | None = None, ascii: bool = True,
+                 lines: bool = True, clear: bool = False) -> str:
+    """The latest traffic on a COM port that has a serial_attach peer or a serial_link: one line per
+    chunk moved in a 10 ms quantum, as `emulated_ms host_s direction hex |ascii|`, plus handshake line
+    changes (guest DTR/RTS, the peer's CTS/DSR/DCD/RI). "COM1>" is the guest sending, "<COM1" bytes
+    reaching it; on a link, end A's output and end B's. The trace is always on and keeps the last
+    4000 events; serial_attach(log=...) or serial_link(log=...) also writes everything to a file.
+
+    last: how many events (0 = all kept); since_ms: only events from this emulated time on;
+    ascii: add the printable characters; lines: include line changes; clear: empty it after reading.
+    """
+    name = _current
+    trace = None
+    end = _serial_peers.get((name, port))
+    if end is not None:
+        trace = end.trace
+    else:
+        for link in _serial_links:
+            if any((e.vm_name, e.port) == (name, port) for e in link):
+                trace = link[0].trace
+    if trace is None:
+        raise ValueError(f"nothing attached to {name} COM{port}: use serial_attach or serial_link first")
+    rows = trace.read(last, since_ms, ascii, lines)
+    head = f"{trace.count} events" + (f", {trace.dropped} dropped from the ring" if trace.dropped else "") \
+        + (f", log {trace.path}" if trace.path else "")
+    if clear:
+        trace.clear()
+    return head + "\n" + ("\n".join(rows) if rows else "(no traffic yet)")
 
 
 _pump_thread: threading.Thread | None = None

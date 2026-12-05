@@ -72,6 +72,11 @@ the cases above, and say why.
   `record_stop`/`record_stop_all` overlays each frame's CPU cycles, sample position and
   picture/sound hashes, to show VMs or picture and sound staying in step. A sound card
   holding a DC level after playback shows as a constant level (peak = RMS), not sound.
+- **Serial ports:** `vm_start(serial=[1])`, then `serial_attach(peer="pty"|"tcp"|"modem")` for a host program, or
+  `serial_link` to another VM. To debug a serial protocol (a remote debugger, a file transfer), read
+  `serial_trace()`: each 10 ms chunk both ways with emulated ms, host time, hex and ASCII, and DTR/RTS,
+  CTS/DSR/DCD changes; `log=path` on serial_attach/serial_link writes all of it to a file. DOS sends a
+  byte at a time, so text is spread over several chunks.
 - **DOS:** `dos_run("command")` waits for a DOS prompt (so it's safe straight after `vm_start`), types
   the command and waits for the prompt to return. `dos_install_files` copies onto C:
   while the VM is stopped, and `dos_get_files` copies back out (wildcards, e.g. a build's `*.MAP`);
