@@ -113,6 +113,27 @@ def put_files(img: str | os.PathLike, files: list[str | os.PathLike], dest_dir: 
     return copied
 
 
+def get_files(img: str | os.PathLike, dos_paths: list[str], dest_dir: str | os.PathLike) -> list[str]:
+    """Copy files out of the image's first partition into a host directory (made if missing).
+    DOS paths may use wildcards ("\\SRC\\*.MAP") and name directories (copied whole). Existing
+    host files are overwritten; DOS timestamps are kept. Returns the DOS paths copied."""
+    part = f"{img}@@{partition_offset(img)}"
+    dest = Path(dest_dir).expanduser()
+    dest.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    for p in dos_paths:
+        src = "::/" + p.replace("\\", "/").lstrip("/").removeprefix("C:").removeprefix("c:").lstrip("/")
+        r = subprocess.run([_tool("mcopy"), "-i", part, "-s", "-o", "-m", "-v", src, str(dest) + "/"],
+                           capture_output=True, text=True, env=MTOOLS_ENV)
+        names = [l.removeprefix("Copying ").strip() for l in (r.stdout + r.stderr).splitlines()
+                 if l.startswith("Copying ")]
+        if r.returncode and not names:
+            raise FileNotFoundError(f"{p}: {r.stderr.strip() or 'mcopy failed'}")
+        files = [n for n in names if not any(o.startswith(n + "/") for o in names)]     # not directories
+        copied += [n.removeprefix("::").replace("/", "\\") for n in files]
+    return copied
+
+
 def write_text(img: str | os.PathLike, dos_path: str, text: str) -> None:
     """Write a text file (CRLF line endings) into the image's first partition."""
     with tempfile.TemporaryDirectory() as tmp:

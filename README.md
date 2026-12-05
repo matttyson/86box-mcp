@@ -153,7 +153,7 @@ On Windows the server talks to 86Box over TCP on `127.0.0.1`, with a token
 (there are no UNIX sockets). `vm_start` shows the normal 86Box window by
 default there; pass `window=False` to run headless, or set `BOX86_WINDOW=0`
 to make that the default (`BOX86_WINDOW=1` shows it on other systems). The
-DOS disk tools (`dos_create_vm`, `dos_install_files`, `dos_put_floppy`) need
+DOS disk tools (`dos_create_vm`, `dos_install_files`, `dos_get_files`, `dos_put_floppy`) need
 mtools (`mformat`, `mcopy`, `mmd`, `mattrib`) on `PATH` or in
 `BOX86_MTOOLS_DIR`; MSYS2 has a `mtools` package. Recordings need `ffmpeg`
 on `PATH`. `python -m box86mcp.ctl` listens on loopback TCP, with a token in
@@ -478,7 +478,7 @@ These work with any guest OS:
 Programs read the mouse and keyboard in different ways, and input that works in one can fail in another: [docs/input-quirks.md](docs/input-quirks.md) lists what we've found, program by program.
 
 DOS helpers assume DOS and FAT disks: `dos_create_vm` (VM with a bootable DOS
-disk; takes `config` and `nvr` like `vm_create`), `dos_install_files` (copy files of any size onto C: while stopped),
+disk; takes `config` and `nvr` like `vm_create`), `dos_install_files` (copy files of any size onto C: while stopped), `dos_get_files` (copy files back out of C:, wildcards allowed, while stopped),
 `dos_put_floppy` (hot-insert a floppy with some files) and `dos_run` (type a
 command and wait for the prompt).
 
@@ -639,7 +639,7 @@ debugger assumes the stub's default port, 12345.
 
 Some tools only work where the MCP server runs:
 
-- `vm_create`, `dos_create_vm`, `dos_install_files` and `vm_start` work on VM
+- `vm_create`, `dos_create_vm`, `dos_install_files`, `dos_get_files` and `vm_start` work on VM
   folders on the MCP server's own machine. To get a VM onto 86Box's machine,
   copy its folder there once 86Box has exited, since it saves the CMOS when
   it exits.

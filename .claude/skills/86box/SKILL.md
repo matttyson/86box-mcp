@@ -70,7 +70,8 @@ the cases above, and say why.
   picture/sound hashes, to show VMs or picture and sound staying in step. A sound card
   holding a DC level after playback shows as a constant level (peak = RMS), not sound.
 - **DOS:** `dos_run("command")` types it and waits for the prompt. `dos_install_files` copies onto C:
-  while the VM is stopped; `dos_put_floppy` or `cdrom_insert(files=[...])` while it runs.
+  while the VM is stopped, and `dos_get_files` copies back out (wildcards, e.g. a build's `*.MAP`);
+  `dos_put_floppy` or `cdrom_insert(files=[...])` while it runs.
 
 ## Memory and state
 
@@ -149,7 +150,7 @@ media and resets.
 ## Pitfalls
 
 - `screen_text` and `wait_for_text` only work in text modes.
-- The disk tools (`dos_install_files`, `dos_create_vm`) need the VM stopped.
+- The disk tools (`dos_install_files`, `dos_get_files`, `dos_create_vm`) need the VM stopped.
 - Held means nothing in the guest runs between calls: no network replies, no background programs.
   If something "hangs", check whether you are waiting on the guest while it's held.
 - Mouse movement is relative, and guests accelerate it: use `mouse_to` for positions. But

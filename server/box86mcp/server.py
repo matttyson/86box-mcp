@@ -297,6 +297,26 @@ def dos_install_files(paths: list[str], dest_dir: str = "\\", vm_dir: str | None
     return f"copied {', '.join(copied)} to C:{dest_dir}"
 
 
+@tool()
+def dos_get_files(paths: list[str], dest_dir: str, vm_dir: str | None = None) -> str:
+    """Copy files from the VM's C: drive to a host directory: the way back from dos_install_files,
+    e.g. a build's outputs (paths=["\\SRC\\*.EXE", "\\SRC\\*.MAP"]). Wildcards work, and a
+    directory is copied whole; existing host files are overwritten; DOS timestamps are kept.
+
+    The VM must be stopped (vm_stop): while 86Box runs, its cached writes may not be on the disk yet.
+    vm_dir defaults to the last VM started.
+    """
+    if _vm is not None and _vm.running():
+        raise AutomationError("stop the VM first (vm_stop): its latest writes may still be in 86Box's cache")
+    target = VM(vm_dir) if vm_dir else _vm
+    if target is None:
+        raise ValueError("no VM known yet; pass vm_dir")
+    copied = disk.get_files(target.hdd_image(), paths, dest_dir)
+    if not copied:
+        return "nothing matched"
+    return f"copied {len(copied)} to {Path(dest_dir).expanduser()}: {', '.join(copied)}"
+
+
 _binary: Path | None = None     # chosen with vm_start(binary=...); sticks for the session
 
 
