@@ -783,7 +783,7 @@ def _set_link_lines(auto, end: _SerialEnd, far: dict, own: dict) -> None:
 
 @tool()
 def serial_link(vm_a: str, vm_b: str, port_a: int = 1, port_b: int = 1, wiring: str = "full",
-                unlink: bool = False, log: str | None = None) -> str:
+                unlink: bool = False, log: str | None = None, decode: str | None = None) -> str:
     """Join two VMs' COM ports with a null-modem cable, for serial multiplayer and file transfer
     between guests. unlink=True removes it.
 
@@ -802,6 +802,8 @@ def serial_link(vm_a: str, vm_b: str, port_a: int = 1, port_b: int = 1, wiring: 
 
     The traffic is traced both ways: serial_trace shows the latest bytes and line changes, and log
     (a file path) also writes every event to that file as it happens.
+    decode: a protocol decoder that turns the traffic into readable records as it flows (see
+    serial_trace; serial_decoders lists them): "owtrap" (Open Watcom remote debugging), "text".
     """
     for name in (vm_a, vm_b):
         st = _vms.get(name)
@@ -832,9 +834,10 @@ def serial_link(vm_a: str, vm_b: str, port_a: int = 1, port_b: int = 1, wiring: 
         end.next = state[end]["pos"]
     for end, far in (ends, ends[::-1]):
         _set_link_lines(_vms[end.vm_name].vm.auto, end, state[far], state[end])
-    ends[0].trace = ends[1].trace = serialtrace.SerialTrace(f"{vm_a}:COM{port_a}>", f"<{vm_b}:COM{port_b}", log)
+    ends[0].trace = ends[1].trace = serialtrace.SerialTrace(f"{vm_a}:COM{port_a}>", f"<{vm_b}:COM{port_b}", log,
+                                                            decode=decode)
     _serial_links.append(ends)
-    extra = f", logging to {log}" if log else ""
+    extra = (f", logging to {log}" if log else "") + (f", decoding {decode}" if decode else "")
     return f"linked {vm_a} COM{port_a} and {vm_b} COM{port_b} (null modem, {wiring} handshake{extra})"
 
 
@@ -922,7 +925,7 @@ def _serial_port(port: int) -> int:
 @tool()
 def serial_attach(port: int = 1, peer: str = "modem", dial: dict[str, str] | None = None,
                   default: str | None = None, address: str = "127.0.0.1:0", link: str | None = None,
-                  detach: bool = False, log: str | None = None) -> str:
+                  detach: bool = False, log: str | None = None, decode: str | None = None) -> str:
     """Put a device on the host side of one of the VM's COM ports (started with vm_start(serial=[port])).
 
     peer:
@@ -941,6 +944,8 @@ def serial_attach(port: int = 1, peer: str = "modem", dial: dict[str, str] | Non
     The traffic is traced both ways, with DTR/RTS and CTS/DSR/DCD/RI changes: serial_trace shows the
     latest events, and log (a file path) also writes every event to that file as it happens, with
     emulated ms, host seconds, direction, hex and ASCII. Use it to debug a serial protocol.
+    decode: a protocol decoder that turns the traffic into readable records as it flows (see
+    serial_trace; serial_decoders lists them): "owtrap" (Open Watcom remote debugging), "text".
 
     A held VM moves bytes every lockstep quantum (10 ms of emulated time): it steps in quanta so
     traffic flows during step and the wait tools too. A released VM's bytes move in host time: the
@@ -967,7 +972,7 @@ def serial_attach(port: int = 1, peer: str = "modem", dial: dict[str, str] | Non
     else:
         raise ValueError("peer must be modem, tcp or pty")
     v = vm()
-    trace = serialtrace.SerialTrace(f"COM{port}>", f"<COM{port}", log)
+    trace = serialtrace.SerialTrace(f"COM{port}>", f"<COM{port}", log, decode=decode)
     _serial_peers[(name, port)] = _PeerEnd(p, v.auto.serial_out(port, 0, 1)["pos"], trace)
     v.auto.serial_lines(port, *p.lines().as_tuple())
     _ensure_serial_pump_thread()
@@ -975,7 +980,8 @@ def serial_attach(port: int = 1, peer: str = "modem", dial: dict[str, str] | Non
     where = {"modem": lambda: f"dialling {default or 'nothing by default'}" + (f", numbers {dial}" if dial else ""),
              "tcp": lambda: f"listening on {d['address']}",
              "pty": lambda: f"at {d['path']}" + (f" (link {link})" if link else "")}[peer]()
-    return f"{peer} on {name} COM{port}, {where}" + (f", logging to {log}" if log else "")
+    return (f"{peer} on {name} COM{port}, {where}" + (f", logging to {log}" if log else "")
+            + (f", decoding {decode}" if decode else ""))
 
 
 @tool()
@@ -992,7 +998,7 @@ def serial_status() -> list[dict]:
 
 @tool()
 def serial_trace(port: int = 1, last: int = 40, since_ms: int | None = None, ascii: bool = True,
-                 lines: bool = True, clear: bool = False) -> str:
+                 lines: bool = True, clear: bool = False, decode: str | None = None, view: str = "auto") -> str:
     """The latest traffic on a COM port that has a serial_attach peer or a serial_link: one line per
     chunk moved (per 10 ms quantum when held; as it arrives, or per 1-10 ms poll, when released), as `emulated_ms host_s direction hex |ascii|`, plus handshake line
     changes (guest DTR/RTS, the peer's CTS/DSR/DCD/RI). "COM1>" is the guest sending, "<COM1" bytes
@@ -1001,6 +1007,16 @@ def serial_trace(port: int = 1, last: int = 40, since_ms: int | None = None, asc
 
     last: how many events (0 = all kept); since_ms: only events from this emulated time on;
     ascii: add the printable characters; lines: include line changes; clear: empty it after reading.
+
+    decode: start decoding with this protocol decoder from now on ("none" stops); it can also be
+    set on serial_attach/serial_link, to decode from the first byte. serial_decoders lists them.
+    Decoded records are `emulated_ms host_s direction = record`: for "owtrap", each trap request
+    with its fields, the reply with its round trip in ms, and link trouble (NAKs, CRC errors,
+    resends, speed sync). They're kept in their own ring, so they reach much further back than the
+    raw chunks; records repeated back to back (a NAK loop) are folded into one line with a count,
+    and what is half done (a block still arriving, a request awaiting its reply) is listed last.
+    view: "decoded", "raw" (the hex chunks), "both" interleaved, or "auto" (decoded when a decoder
+    is on, else raw).
     """
     name = _current
     trace = None
@@ -1013,12 +1029,40 @@ def serial_trace(port: int = 1, last: int = 40, since_ms: int | None = None, asc
                 trace = link[0].trace
     if trace is None:
         raise ValueError(f"nothing attached to {name} COM{port}: use serial_attach or serial_link first")
-    rows = trace.read(last, since_ms, ascii, lines)
-    head = f"{trace.count} events" + (f", {trace.dropped} dropped from the ring" if trace.dropped else "") \
+    if decode is not None:
+        trace.set_decoder(decode)
+    rows = trace.read(last, since_ms, ascii, lines, view)
+    shown = view if view != "auto" else ("decoded" if trace.decoder else "raw")
+    head = f"{trace.count} events" + (f", decoder {trace.decoder.name}" if trace.decoder else "") \
         + (f", log {trace.path}" if trace.path else "")
+    dropped = trace.dropped if shown != "decoded" else trace.decoded_dropped
+    if dropped:
+        head += (f"\nWARNING: {dropped} older {'raw ' if shown != 'decoded' else 'decoded '}events have been "
+                 "dropped from the ring" + (f"; all of them are in {trace.path}" if trace.path else
+                                            "; serial_attach/serial_link log=PATH keeps everything"))
     if clear:
         trace.clear()
     return head + "\n" + ("\n".join(rows) if rows else "(no traffic yet)")
+
+
+@tool()
+def serial_decoders() -> dict[str, str]:
+    """The protocol decoders that serial_attach, serial_link and serial_trace take as decode=."""
+    from . import decoders
+    return decoders.names()
+
+
+@tool()
+def serial_decode_log(log: str, decode: str, last: int = 200, raw: bool = False) -> str:
+    """Decode a log file written by serial_attach/serial_link(log=...) with a protocol decoder, as
+    serial_trace would show it: for a session that ran without decode=, or one long enough that the
+    ring lost its start. last: how many lines from the end (0 = all); raw=True interleaves the hex.
+    From a shell: python3 -m box86mcp.decoders DECODER LOGFILE."""
+    from . import decoders
+    lines = decoders.decode_log(log, decode, raw=raw)
+    total = len(lines)
+    lines = lines[-last:] if last else lines
+    return f"{total} lines" + (f", the last {len(lines)}" if len(lines) < total else "") + "\n" + "\n".join(lines)
 
 
 _pump_thread: threading.Thread | None = None

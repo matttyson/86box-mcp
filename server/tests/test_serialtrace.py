@@ -203,3 +203,31 @@ def test_vm_restart_keeps_serial_peer(tmp_path, server):
         assert log.read_text().count("restart (") == 3
     finally:
         os.close(fd)
+
+
+def test_decode_live(tmp_path, server):
+    """decode= on serial_attach decodes as the bytes flow; serial_trace switches decoders and views;
+    serial_decode_log decodes the log file afterwards."""
+    server.vm_start(str(make_dos_vm(tmp_path / "vm")), serial=[1])
+    assert "found" in server.wait_for_text("C:\\>", 60000)
+    log = tmp_path / "com1.log"
+    assert "decoding text" in server.serial_attach(peer="pty", log=str(log), decode="text")
+    assert {"owtrap", "text"} <= set(server.serial_decoders())
+    server.dos_run("MODE COM1:9600,N,8,1")
+    server.dos_run("ECHO HELLO WORLD>COM1")
+    server.dos_run("ECHO SECOND LINE>COM1")
+    out = server.serial_trace()
+    assert "decoder text" in out
+    assert "COM1> = HELLO WORLD" in out and "COM1> = SECOND LINE" in out
+    assert "COM1> 0d 0a" not in out                          # decoded view: no hex
+    raw = server.serial_trace(view="raw", last=0)
+    assert "COM1> = " not in raw and "0d 0a" in raw
+    both = server.serial_trace(view="both", last=0)
+    assert both.index("COM1> 4") < both.index("= HELLO WORLD") < both.rindex("0d 0a")
+    # Switch decoder mid-session: the text isn't Watcom blocks, so owtrap calls it noise.
+    server.serial_trace(decode="owtrap")
+    server.dos_run("ECHO XY>COM1")
+    assert "noise: 58 59" in server.serial_trace(last=5)
+    text = server.serial_decode_log(str(log), "text", last=0)
+    assert "HELLO WORLD" in text and "SECOND LINE" in text
+    assert log.read_text().count(" = HELLO WORLD") == 1       # decoded lines are in the log too

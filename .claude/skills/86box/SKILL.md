@@ -82,7 +82,12 @@ the cases above, and say why.
   `serial_link` to another VM. To debug a serial protocol (a remote debugger, a file transfer), read
   `serial_trace()`: each chunk both ways (per 10 ms quantum when held; within 1-10 ms when released) with emulated ms, host time, hex and ASCII, and DTR/RTS,
   CTS/DSR/DCD changes; `log=path` on serial_attach/serial_link writes all of it to a file. DOS sends a
-  byte at a time, so text is spread over several chunks.
+  byte at a time, so text is spread over several chunks: `decode="text"` (on serial_attach/serial_link,
+  or later on serial_trace) shows whole lines instead. `decode="owtrap"` decodes Open Watcom remote
+  debugging (wd -tr=ser / serserv): each trap request with its fields, its reply and round trip, and link
+  trouble (NAK of an intact block = the receiver lost it, resends, CRC errors, speed sync); repeats fold
+  into one line. `view="raw"|"decoded"|"both"`; `serial_decode_log(log, decode)` decodes a log file
+  afterwards. New decoders: a module in `server/box86mcp/decoders/` (see its `__init__.py`).
 - **DOS:** `dos_run("command")` waits for a DOS prompt (so it's safe straight after `vm_start`), types
   the command and waits for the prompt to return. `dos_install_files` copies onto C:
   while the VM is stopped, and `dos_get_files` copies back out (wildcards, e.g. a build's `*.MAP`);
