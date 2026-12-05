@@ -69,7 +69,8 @@ the cases above, and say why.
   `record_stop`/`record_stop_all` overlays each frame's CPU cycles, sample position and
   picture/sound hashes, to show VMs or picture and sound staying in step. A sound card
   holding a DC level after playback shows as a constant level (peak = RMS), not sound.
-- **DOS:** `dos_run("command")` types it and waits for the prompt. `dos_install_files` copies onto C:
+- **DOS:** `dos_run("command")` waits for a DOS prompt (so it's safe straight after `vm_start`), types
+  the command and waits for the prompt to return. `dos_install_files` copies onto C:
   while the VM is stopped, and `dos_get_files` copies back out (wildcards, e.g. a build's `*.MAP`);
   `dos_put_floppy` or `cdrom_insert(files=[...])` while it runs.
 
@@ -106,6 +107,9 @@ measure the host renderer.
   blocks once it has started (the map named like the EXE); a 32-bit one needs `bases` or
   `anchor="symbol=linear"`. A Borland map linked with `/l` adds line numbers: `"FILE.CPP:19"` is
   then an address too, and stops show the line. `symbol_lookup` goes both ways.
+- `break_at_program_start(map, command="PROG args")` types the command and stops at the program's
+  first DOS call (before `main`) with its map loaded: the way to debug a program that runs too
+  briefly to load symbols into, or to break early in its startup.
 - `breakpoint_set(addr)` for code, or `breakpoint_set(addr, "write"/"read"/"access", length)` for
   data. Addresses are linear (segment × 16 + offset in real mode), or strings: `"seg:off"` in hex
   (`"4118:3aa8"`, `"ds:0bf2"`), or a symbol with an optional offset (`"TWindow::zoom"`,

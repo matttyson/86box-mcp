@@ -1514,28 +1514,49 @@ _PROMPT = re.compile(r"^[A-Z]:\\[^>]*>$")
 
 
 @tool()
-def dos_run(command: str, timeout_ms: int = 30000, poll_ms: int = 100) -> str:
+def dos_run(command: str, timeout_ms: int = 30000, poll_ms: int = 100, wait_for_prompt: bool = True) -> str:
     """Type a DOS command plus Enter, run until the command prompt returns, and return the screen text.
 
+    First waits (up to timeout_ms of emulated time) for a prompt to be showing, so a command given
+    straight after vm_start, while the machine still boots, isn't typed into the BIOS or a startup
+    program and lost. wait_for_prompt=False types at once, e.g. to answer a program's question.
     Gives up after timeout_ms of emulated time (the program may still be running or waiting for input).
     """
     v = vm()
+    if wait_for_prompt and _at_prompt(v) is None:
+        waited = 0
+        while waited < timeout_ms and _at_prompt(v) is None:
+            _advance(poll_ms)
+            waited += poll_ms
+        if _at_prompt(v) is None:
+            return (f"NOT TYPED: no DOS prompt within {timeout_ms} ms emulated (still booting, or a program "
+                    f"is running); wait longer, or wait_for_prompt=False to type anyway.\n{_screen_or_note(v)}")
     _type(command + "\n", 40)
     waited = 0
     while waited < timeout_ms:
         _advance(poll_ms)
         waited += poll_ms
-        scr = v.auto.text() if v.auto.status().get("bios_mode", 0) in (2, 3, 7) else None
-        if scr:
-            row, col = scr.cursor
-            line = scr.lines[row].rstrip() if row < len(scr.lines) else ""
-            if _PROMPT.match(line) and col == len(line):
-                return scr.render()
+        scr = _at_prompt(v)
+        if scr is not None:
+            return scr.render()
+    return f"TIMED OUT after {timeout_ms} ms emulated; still running or waiting for input.\n{_screen_or_note(v)}"
+
+
+def _at_prompt(v: VM):
+    """The text screen if the cursor sits at the end of a DOS prompt line, else None."""
+    if v.auto.status().get("bios_mode", 0) not in (2, 3, 7):
+        return None
+    scr = v.auto.text()
+    row, col = scr.cursor
+    line = scr.lines[row].rstrip() if row < len(scr.lines) else ""
+    return scr if _PROMPT.match(line) and col == len(line) else None
+
+
+def _screen_or_note(v: VM) -> str:
     try:
-        screen = v.auto.text().render()
+        return v.auto.text().render()
     except AutomationError as e:
-        screen = f"(no text screen: {e})"
-    return f"TIMED OUT after {timeout_ms} ms emulated; still running or waiting for input.\n{screen}"
+        return f"(no text screen: {e})"
 
 
 # Recording -----------------------------------------------------------------
@@ -2514,6 +2535,103 @@ def load_symbols(path: str, load_segment: int | str | None = None, bases: dict[s
 
 
 @tool()
+def break_at_program_start(map_path: str, command: str | None = None, timeout_ms: int = 30000,
+                           program: str | None = None) -> str:
+    """Catch a 16-bit DOS program as it starts, load its map, and stop before its own code runs:
+    for programs too quick to catch with load_symbols while they run.
+
+    With command, waits for the DOS prompt and types it (e.g. "LARGECP" or "TVSAMPLE /x");
+    without, start the program some other way within timeout_ms (a batch file already running).
+    The program is the one named like the map (FOO.MAP -> FOO.EXE), or program. It is caught at
+    its first DOS call (INT 21h), which every C runtime makes in its startup code before main:
+    the CPU stops just after that call returns, its load segment is read from DOS's memory blocks,
+    and the map is loaded there (as load_symbols would). Then set breakpoints ("main",
+    "FILE.C:12") and run_until_break. Open Watcom and Borland 16-bit maps; DOS 4 or later.
+    """
+    v, g = _debugger()
+    m = S.load(map_path)
+    if m.kind not in S.SEG16:
+        raise ValueError(f"a {m.kind} map: break_at_program_start handles 16-bit DOS programs (seg:off maps)")
+    name = (program or Path(map_path).stem).upper()
+    if v.gdb_stopped:
+        _resume(v, g)
+    deadline = v.auto.status()["ms"] + timeout_ms
+    if command is not None:
+        while _at_prompt(v) is None:
+            if v.auto.status()["ms"] >= deadline:
+                return f"NOT STARTED: no DOS prompt within {timeout_ms} ms emulated.\n{_screen_or_note(v)}"
+            _advance(100)
+        _type(command, 40)
+    old = set(S.find_psps(_conventional(v), name))      # an earlier copy still loaded, e.g. a shell-out
+    int21 = int.from_bytes(v.auto.memr(0x84, 4), "little")
+    int21 = (int21 >> 16) * 16 + (int21 & 0xFFFF)
+    temp = [(int21, "exec", 1)]
+    temp = [k for k in temp if k not in v.breaks]
+    for k in temp:
+        g.set_break(*k)
+        v.breaks.add(k)
+    try:
+        pending = False         # a stop the stub has reported but we haven't received yet
+        if command is not None:
+            enter = K.scancode("enter")
+            with v.expecting_stop():        # the replies report a stop as soon as the CPU reaches INT 21h
+                for down in (True, False):
+                    pending |= v.auto.keys(down, [enter]).get("stopped") == "debugger"
+        calls = 0
+        while True:
+            if not pending:
+                left = deadline - v.auto.status()["ms"]
+                if left <= 0:
+                    return f"{name} didn't start (no DOS call from it) within {timeout_ms} ms; {calls} other DOS calls passed"
+                _resume(v, g)
+                with v.expecting_stop():
+                    r = v.auto.step(left)
+                if r.get("stopped") != "debugger":
+                    continue
+            pending = False
+            g.recv(timeout=10)
+            v.gdb_stopped = True
+            regs = g.regs()
+            if (regs["eip"] & 0xFFFFF) != int21:
+                return _stop_report(v, "another breakpoint, before the program started")
+            calls += 1
+            frame = v.auto.memr(regs["ss"] * 16 + (regs["esp"] & 0xFFFF), 4)
+            ip, cs = int.from_bytes(frame[:2], "little"), int.from_bytes(frame[2:], "little")
+            mem = _conventional(v)
+            for psp in set(S.find_psps(mem, name)) - old:
+                size = int.from_bytes(mem[(psp - 1) * 16 + 3:(psp - 1) * 16 + 5], "little")
+                if psp <= cs < psp + size:
+                    break
+            else:
+                continue
+            break
+    finally:
+        for k in temp:
+            g.clear_break(*k)
+            v.breaks.discard(k)
+    ah = (regs["eax"] >> 8) & 0xFF
+    ret = cs * 16 + ip                     # run to the instruction after its INT 21h
+    if (ret, "exec", 1) not in v.breaks:
+        g.set_break(ret, "exec", 1)
+        _resume(v, g)
+        with v.expecting_stop():
+            r = v.auto.step(5000)
+        if r.get("stopped") == "debugger":
+            g.recv(timeout=10)
+            v.gdb_stopped = True
+        else:
+            _stop_cpu(v, g)
+        g.clear_break(ret, "exec", 1)
+    seg = (psp + 0x10) & 0xFFFF
+    t = S.place(m, Path(map_path).name, seg)
+    v.symbols = t
+    head = (f"{name} started: PSP {psp:04x}, load segment {seg:04x}; {len(t)} symbols from {t.source}" +
+            (f", {len(t.lines)} line numbers" if t.lines else "") +
+            f". Stopped after its first DOS call (INT 21h AH={ah:02x}h), before main.")
+    return head + "\n" + _stop_report(v, f"its first DOS call returned")
+
+
+@tool()
 def symbol_lookup(query: int | str, limit: int = 20) -> str:
     """An address (a number, "seg:off", or a symbol+offset) -> the symbol it falls in and how far
     in (and the source line, from a map with line numbers); "FILE.C:12" -> that line's code; or a name, or part of one -> the matching symbols with their linear addresses. Needs
@@ -2658,7 +2776,7 @@ def _callers(v: VM, r: dict, bits: int, cs_base: int, stack_lin: int, sp: int) -
                 seg = int.from_bytes(stack[i + 2:i + 4], "little")
                 ret = seg * 16 + val
                 t = _symbols(v)
-                plausible = 0x500 <= ret < 0x10FFF0 and (t is None or t.lookup(ret, 0x8000) is not None)
+                plausible = 0x500 <= ret < 0x10FFF0 and (t is None or t.lookup(ret, 0x8000) is not None or t.covers(ret))
                 if plausible and seg:
                     reads += 1
                     try:
@@ -2675,7 +2793,7 @@ def _callers(v: VM, r: dict, bits: int, cs_base: int, stack_lin: int, sp: int) -
         elif reads < 48:
             ret = (cs_base + val) & 0xFFFFFFFF
             t = _symbols(v)
-            plausible = (t.lookup(ret, 0x8000) is not None) if t is not None else abs(val - r["eip"]) < 0x100000
+            plausible = (t.lookup(ret, 0x8000) is not None or t.covers(ret)) if t is not None else abs(val - r["eip"]) < 0x100000
             if plausible and val > 7:
                 reads += 1
                 try:
