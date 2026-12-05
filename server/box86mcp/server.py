@@ -2007,8 +2007,8 @@ def read_memory(addr: int | str, length: int = 256, linear: bool = False, view: 
     if linear:
         view = "linear"
     v = vm()
-    named = isinstance(addr, str)
     addr, note = _resolve(v, addr)
+    named = note is not None             # a symbol or seg:off, not a number
     if named and view == "bus" and v.auto.regs().get("cr0", 0) & x86.CR0_PG:
         view = "linear"
     _mem_args(addr, length, view, width)
@@ -2031,7 +2031,7 @@ def read_memory(addr: int | str, length: int = 256, linear: bool = False, view: 
         else:
             vals = " ".join(chunk[i:i + width][::-1].hex() for i in range(0, len(chunk), width))
         lines.append(f"{addr + off:08x}  {vals:<47}  {asc}")
-    if named:
+    if note:
         lines.insert(0, note)
     return "\n".join(lines)
 
@@ -2048,8 +2048,8 @@ def write_memory(addr: int | str, hex_bytes: str | None = None, value: int | Non
         raise ValueError("give hex_bytes or value")
     data = bytes.fromhex(hex_bytes) if hex_bytes is not None else value.to_bytes(width, "little", signed=value < 0)
     v = vm()
-    named = isinstance(addr, str)
     addr, note = _resolve(v, addr)
+    named = note is not None             # a symbol or seg:off, not a number
     if named and view == "bus" and v.auto.regs().get("cr0", 0) & x86.CR0_PG:
         view = "linear"
     _mem_args(addr, len(data), view, width)
@@ -2059,7 +2059,7 @@ def write_memory(addr: int | str, hex_bytes: str | None = None, value: int | Non
         _need_bus_access(v, f'view="{view}", width={width}')
         v.auto.memw(addr, data, view=view, width=width)
     return f"wrote {len(data)} bytes at {addr:#x}" + (f" ({view})" if view != "bus" else "") + \
-        (f" [{note}]" if named else "")
+        (f" [{note}]" if note else "")
 
 
 @tool()
@@ -2340,8 +2340,12 @@ def _symbols(v: VM):
 
 
 def _sym_name(v: VM, linear: int) -> str | None:
+    """"Func+0x12", with the source line when the map had line numbers: "Func+0x12 (FILE.C:40)"."""
     t = _symbols(v)
-    return t.describe(linear) if t is not None else None
+    if t is None:
+        return None
+    name, line = t.describe(linear), t.line_at(linear)
+    return f"{name} ({line})" if name and line else (name or line)
 
 
 def _resolve(v: VM, addr: int | str) -> tuple[int, str | None]:
@@ -2393,6 +2397,11 @@ def _resolve_note(v: VM, linear: int, note: str | None) -> str:
     return f"linear {linear:#x} = {sym}" if sym else ""
 
 
+def _conventional(v: VM) -> bytes:
+    """Linear 0 to 640 KB."""
+    return b"".join(v.auto.memr(a, min(CHUNK, 0xA0000 - a)) for a in range(0, 0xA0000, CHUNK))
+
+
 def _anchor_list(anchor: str) -> list[tuple[str, int]]:
     out = []
     for part in anchor.split(","):
@@ -2411,13 +2420,16 @@ def load_symbols(path: str, load_segment: int | str | None = None, bases: dict[s
     "TEditor::formatLine+0x79" (and "seg:off"); stops, step_instructions and debug_where name the
     function the CPU is in. The table belongs to this run of the VM; append=True adds to it.
 
-    Maps: Open Watcom wlink (option map), 16-bit and 32-bit; or plain "address name" lines with
+    Maps: Open Watcom wlink (option map), 16-bit and 32-bit; Borland TLINK (/m or /s; /l adds
+    line numbers, so "FILE.CPP:19" works as an address and stops show the line); or plain "address name" lines with
     linear addresses (nm output).
 
     Where the program sits in memory:
     - 16-bit DOS (seg:off map): load_segment, the paragraph the image was loaded at (PSP + 10h),
-      as hex. Leave it out (or "auto") while the program is running its own code, e.g. waiting for
-      a key: it is then worked out as SS - DGROUP, as Open Watcom programs run with SS = DGROUP.
+      as hex. Leave it out (or "auto") once the program has started: it is found from DOS's memory
+      blocks, as the PSP of the program named like the map (FOO.MAP -> FOO.EXE; DOS 4 or later).
+      Failing that, as SS - DGROUP for Open Watcom, DS - DGROUP for Borland, which holds while the
+      program runs its own code (not inside a DOS call, nor in Borland's huge model).
     - 32-bit (object:offset map, DOS/32A, DOS/4GW, PMODE/W): bases {"1": linear address of object
       1, "2": ...}, or anchor "symbol=linear address" for each object you need (comma-separated),
       e.g. a function's address found with find_memory on its first bytes, or a stop in known code.
@@ -2428,7 +2440,7 @@ def load_symbols(path: str, load_segment: int | str | None = None, bases: dict[s
     how = ""
     seg = None
     obj_bases: dict[int, int] | None = None
-    if m.kind == "watcom16":
+    if m.kind in S.SEG16:
         if anchor:
             (aname, alin), *_ = _anchor_list(anchor)
             probe = S.place(m, name, 0)
@@ -2437,15 +2449,22 @@ def load_symbols(path: str, load_segment: int | str | None = None, bases: dict[s
                 raise ValueError(f"anchor {aname} at {alin:#x} isn't on a paragraph boundary from the map's address")
             seg = (off // 16) & 0xFFFF
             how = f" (from anchor {aname})"
+        elif (load_segment is None or str(load_segment).lower() == "auto") and \
+                (psps := S.find_psps(_conventional(v), Path(path).stem)):
+            seg = (psps[-1] + 0x10) & 0xFFFF
+            how = f" (PSP {psps[-1]:04x} of {Path(path).stem.upper()} + 10h, from DOS's memory blocks)"
         elif load_segment is None or str(load_segment).lower() == "auto":
             if "DGROUP" not in m.groups:
                 raise ValueError("the map has no DGROUP to work out the load segment from: give load_segment")
             r = v.auto.regs()
+            # Open Watcom runs with SS = DGROUP; Borland with DS = DGROUP (its compact and large
+            # models have a stack segment of their own)
+            sr = "ds" if m.kind == "borland16" else "ss"
             if x86.mode(r) != "real":
-                raise ValueError(f"the CPU is in {x86.mode(r)} mode, so SS isn't the program's: give load_segment")
+                raise ValueError(f"the CPU is in {x86.mode(r)} mode, so {sr.upper()} isn't the program's: give load_segment")
             dg = m.groups["DGROUP"][0]
-            seg = (r["ss"] - dg) & 0xFFFF
-            how = f" (SS {r['ss']:04x} - DGROUP {dg:04x})"
+            seg = (r[sr] - dg) & 0xFFFF
+            how = f" ({sr.upper()} {r[sr]:04x} - DGROUP {dg:04x}; no block named {Path(path).stem.upper()} in DOS's memory)"
         else:
             seg = _parse_hex(load_segment) if isinstance(load_segment, str) else load_segment
     elif m.kind == "watcom32":
@@ -2462,12 +2481,13 @@ def load_symbols(path: str, load_segment: int | str | None = None, bases: dict[s
         t = cur
     else:
         v.symbols = t
-    out = [f"{len(t)} symbols ({m.kind}) from {t.source}: {t.placement}{how}"]
+    out = [f"{len(t)} symbols ({m.kind}) from {t.source}: {t.placement}{how}" +
+           (f", {len(t.lines)} line numbers" if t.lines else "")]
     try:
         r = v.auto.regs()
         lin = (r["cs_base"] + r["eip"]) & 0xFFFFFFFF
-        out.append(f"the CPU is at linear {lin:#x}" + (f", in {t.describe(lin)}" if t.describe(lin) else
-                                                         ", outside these symbols"))
+        here = _sym_name(v, lin)
+        out.append(f"the CPU is at linear {lin:#x}" + (f", in {here}" if here else ", outside these symbols"))
     except (AutomationError, KeyError):
         pass
     return "\n".join(out)
@@ -2476,7 +2496,7 @@ def load_symbols(path: str, load_segment: int | str | None = None, bases: dict[s
 @tool()
 def symbol_lookup(query: int | str, limit: int = 20) -> str:
     """An address (a number, "seg:off", or a symbol+offset) -> the symbol it falls in and how far
-    in; or a name, or part of one -> the matching symbols with their linear addresses. Needs
+    in (and the source line, from a map with line numbers); "FILE.C:12" -> that line's code; or a name, or part of one -> the matching symbols with their linear addresses. Needs
     load_symbols."""
     v = vm()
     t = _symbols(v)
@@ -2488,7 +2508,14 @@ def symbol_lookup(query: int | str, limit: int = 20) -> str:
         if hit is None:
             return f"linear {lin:#x}: no symbol at or below it within 64 KB"
         sym, d = hit
-        return f"linear {lin:#x} = {sym.short}" + (f"+{d:#x}" if d else "") + f"\n  {sym.name}"
+        line = t.line_at(lin)
+        return f"linear {lin:#x} = {sym.short}" + (f"+{d:#x}" if d else "") + \
+            (f" ({line})" if line else "") + f"\n  {sym.name}"
+    if t.lines and re.fullmatch(r".+\.\w+:\d+", query.strip()):
+        addrs = t.find_line(query.strip())
+        if addrs:
+            return "\n".join(f"{a:#010x}  {query.strip()}" + (f" in {t.describe(a)}" if t.describe(a) else "")
+                             for a in addrs)
     hits = t.find(query.strip())
     if not hits:
         return f"no symbol matches {query!r}"

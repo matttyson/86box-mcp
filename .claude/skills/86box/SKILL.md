@@ -100,9 +100,11 @@ measure the host renderer.
 
 **Debug a driver or device emulation.** `vm_start(debugger=True)`, with 86Box built with
 `-D GDBSTUB=ON`. Then:
-- `load_symbols(map)` first if you have the program's linker map (Open Watcom 16/32-bit, or
-  "address name" lines): a 16-bit DOS program's load segment is found from SS while it runs; a
-  32-bit one needs `bases` or `anchor="symbol=linear"`. `symbol_lookup` goes both ways.
+- `load_symbols(map)` first if you have the program's linker map (Open Watcom 16/32-bit, Borland
+  TLINK, or "address name" lines): a 16-bit DOS program's load segment is found from DOS's memory
+  blocks once it has started (the map named like the EXE); a 32-bit one needs `bases` or
+  `anchor="symbol=linear"`. A Borland map linked with `/l` adds line numbers: `"FILE.CPP:19"` is
+  then an address too, and stops show the line. `symbol_lookup` goes both ways.
 - `breakpoint_set(addr)` for code, or `breakpoint_set(addr, "write"/"read"/"access", length)` for
   data. Addresses are linear (segment × 16 + offset in real mode), or strings: `"seg:off"` in hex
   (`"4118:3aa8"`, `"ds:0bf2"`), or a symbol with an optional offset (`"TWindow::zoom"`,

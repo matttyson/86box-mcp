@@ -31,7 +31,7 @@ With `vm_start(debugger=True)`, which uses 86Box's GDB stub:
 | Stop where the driver runs: its interrupt handler, an entry point | `breakpoint_set(addr)`, then `run_until_break` |
 | Catch who writes a buffer or a variable | `breakpoint_set(addr, "write", length)`, also `"read"` and `"access"` |
 | Follow the driver one instruction at a time | `step_instructions(count)` |
-| Name addresses: give and see symbols from a linker map | `load_symbols(map)`, then `"Func+0x10"` or `"seg:off"` as addresses; `symbol_lookup` |
+| Name addresses: give and see symbols from a linker map (Open Watcom, Borland TLINK) | `load_symbols(map)`, then `"Func+0x10"`, `"seg:off"` or `"FILE.C:12"` (maps with line numbers) as addresses; `symbol_lookup` |
 | See where it stopped: code, registers, stack, likely callers | the stop report of `run_until_break` (and of any tool a breakpoint interrupts), `debug_where` |
 | Go on after a stop | `debug_continue`, or `run_until_break` again |
 

@@ -97,3 +97,81 @@ def test_disassembly_and_calls():
     sw = disasm.sweep_to(bytes.fromhex("5051f3ab"), 0x100, 0x104, 16)
     assert [i.offset for i in sw] == [0x100, 0x101, 0x102]
     assert disasm.sweep_to(bytes.fromhex("b8341290"), 0x100, 0x101, 16) is None    # lands mid-instruction
+
+
+# Borland C++ 3.1, TLINK /c /m /s /l (excerpts of a real map; the large model, C++)
+BORLAND = """
+ Start  Stop   Length Name               Class
+
+ 00000H 0238CH 0238DH _TEXT              CODE
+ 0238DH 024C7H 0013BH LARGECP_TEXT       CODE
+ 024D0H 02855H 00386H _DATA              DATA
+ 02900H 0297FH 00080H _STACK             STACK
+
+
+Detailed map of segments
+
+ 0000:0000 0295 C=CODE   S=_TEXT          G=(none)  M=c0.ASM     ACBP=28
+ 0238:000D 013B C=CODE   S=LARGECP_TEXT   G=(none)  M=LARGECP.CPP ACBP=28
+ 024D:0000 0093 C=DATA   S=_DATA          G=DGROUP  M=c0.ASM     ACBP=68
+
+  Address         Publics by Name
+
+ 0238:0033       _main
+ 024D:0094 idle  Grid::cells
+ 0000:1000  Abs  __AHINCR
+
+  Address         Publics by Value
+
+ 0000:1000  Abs  __AHINCR
+ 0238:000D idle  Point::sum() const
+ 0238:0022 idle  Grid::grow(int)
+ 0238:0033       _main
+ 0238:00D5       Point::Point(int,int)
+ 0238:011A       Point::operator !=(const Point far&) const
+ 024D:0094 idle  Grid::cells
+
+Line numbers for largecp.obj(largecp.cpp) segment LARGECP_TEXT
+
+    10 0238:000D    13 0238:0022    15 0238:0033    17 0238:0039
+    19 0238:0063    20 0238:0068    21 0238:0072    22 0238:008A
+    23 0238:00B8    24 0238:00CD    25 0238:00D1
+     6 0238:00D5
+     8 0238:011A
+Program entry point at 0000:0000
+"""
+
+
+def test_borland_publics_dgroup_and_lines():
+    m = S.parse_map(BORLAND)
+    assert m.kind == "borland16" and m.groups["DGROUP"] == (0x24D, 0)
+    assert len(m.entries) == 6                      # by name and by value merged; Abs left out
+    t = S.place(m, "LARGECP.MAP", 0x1000)
+    base = (0x238 + 0x1000) * 16
+    assert t.resolve("main") == base + 0x33         # "_main" from the C name
+    assert t.resolve("Point::operator!=") == base + 0x11A
+    assert t.resolve("Grid::cells") == (0x24D + 0x1000) * 16 + 0x94
+    assert t.resolve("LARGECP.CPP:21") == base + 0x72        # case of the file name ignored
+    assert t.line_at(base + 0x75) == "largecp.cpp:21"
+    assert t.line_at(base + 0xD6) == "largecp.cpp:6"
+    assert t.line_at(base + 0x500) is None
+    assert t.describe(base + 0x75) == "_main+0x42"
+
+
+def test_borland_without_detail_takes_dgroup_from_data():
+    text = BORLAND.split("Detailed map")[0] + "  Address         Publics by Value\n\n 0238:0033       _main\n"
+    m = S.parse_map(text)
+    assert m.groups["DGROUP"] == (0x24D, 0) and not m.lines
+
+
+def test_find_psps_from_memory_blocks():
+    mem = bytearray(0x20000)
+    def block(para, owner, name):
+        mem[para * 16:para * 16 + 3] = b"M" + owner.to_bytes(2, "little")
+        mem[para * 16 + 8:para * 16 + 8 + len(name)] = name
+        mem[(para + 1) * 16:(para + 1) * 16 + 2] = b"\xcd\x20"
+    block(0x0800, 0x0801, b"COMMAND")
+    block(0x0900, 0x0801, b"LARGECP")       # an environment block: owned by another PSP
+    block(0x1000, 0x1001, b"LARGECP")
+    assert S.find_psps(bytes(mem), "largecp") == [0x1001]
+    assert S.find_psps(bytes(mem), "OTHER") == []
