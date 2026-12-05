@@ -100,9 +100,17 @@ measure the host renderer.
 
 **Debug a driver or device emulation.** `vm_start(debugger=True)`, with 86Box built with
 `-D GDBSTUB=ON`. Then:
+- `load_symbols(map)` first if you have the program's linker map (Open Watcom 16/32-bit, or
+  "address name" lines): a 16-bit DOS program's load segment is found from SS while it runs; a
+  32-bit one needs `bases` or `anchor="symbol=linear"`. `symbol_lookup` goes both ways.
 - `breakpoint_set(addr)` for code, or `breakpoint_set(addr, "write"/"read"/"access", length)` for
-  data. Addresses are linear: segment × 16 + offset in real mode.
-- `run_until_break`, `step_instructions(n)`.
+  data. Addresses are linear (segment × 16 + offset in real mode), or strings: `"seg:off"` in hex
+  (`"4118:3aa8"`, `"ds:0bf2"`), or a symbol with an optional offset (`"TWindow::zoom"`,
+  `"TProgram::deskTop+4"`). `read_memory`, `write_memory` and `translate_address` take them too.
+- `run_until_break`, `step_instructions(n)`, `debug_where`. A stop reports the function, the
+  instructions around EIP (with Capstone installed; a watchpoint marks the one that made the
+  access), registers, the top of the stack and the likely callers (return addresses found on the
+  stack, so some can be stale).
 - `io_read`/`io_write` for device registers, `pci_scan`/`pci_config_read`/`pci_config_write`
   (these don't need the debugger on an 86Box with the socket's `ior`/`pcir` commands).
 - `read_memory`/`write_memory` reach the whole 4 GB: `width=4` for MMIO registers, `view="smm"`
