@@ -2924,6 +2924,187 @@ def _resume(v: VM, g: Gdb) -> None:
         v.gdb_stopped = False
 
 
+def _frame_state(v: VM) -> tuple[dict, int, int, int]:
+    """Registers, code size, EIP and the stack top as linear addresses, with the CPU stopped."""
+    r = v.auto.regs()
+    bits = _code_bits(v, r)
+    eip = (r["cs_base"] + r["eip"]) & 0xFFFFFFFF
+    sp = r["esp"] & (0xFFFF if bits == 16 else 0xFFFFFFFF)
+    return r, bits, eip, (r.get("ss_base", r["ss"] * 16) + sp) & 0xFFFFFFFF
+
+
+def _run_to(v: VM, g: Gdb, targets: set[int], accept, timeout_ms: int) -> str | None:
+    """Run until the CPU reaches one of targets and accept(eip, stack top) agrees (so a recursive
+    call reaching the same place doesn't count), or one of the user's breakpoints stops it.
+    Returns why it stopped ("target", or the user's breakpoint), None on a timeout."""
+    temp = [(a, "exec", 1) for a in targets if (a, "exec", 1) not in v.breaks]
+    mine = {k[0] for k in temp}
+    if not v.gdb_stopped:
+        _stop_cpu(v, g)
+    for k in temp:
+        g.set_break(*k)
+        v.breaks.add(k)
+    try:
+        deadline = v.auto.status()["ms"] + timeout_ms
+        while True:
+            left = deadline - v.auto.status()["ms"]
+            if left <= 0:
+                _stop_cpu(v, g)
+                return None
+            _resume(v, g)
+            with v.expecting_stop():
+                r = v.auto.step(left)
+            if r.get("stopped") != "debugger":
+                continue
+            why = describe_stop(g.recv(timeout=10))
+            v.gdb_stopped = True
+            _, _, eip, stack = _frame_state(v)
+            if eip in targets and accept(eip, stack):
+                return "target"
+            if eip not in mine:
+                return why                  # one of the user's breakpoints or watchpoints
+    finally:
+        for k in temp:
+            g.clear_break(*k)
+            v.breaks.discard(k)
+
+
+def _insn_at(v: VM, r: dict, bits: int, eip: int) -> disasm.Insn:
+    return disasm.decode(_read_lin(v, r, eip, 16), r["eip"], bits, 1)[0]
+
+
+def _depth_here(v: VM, r: dict, bits: int, eip: int) -> tuple[object, int | None]:
+    """The function eip is in, and how many bytes it has pushed since its entry (None if the sweep
+    loses track): the return address is at [sp + that]."""
+    t = _symbols(v)
+    fb = t.function_bounds(eip) if t is not None else None
+    if fb is None:
+        raise ValueError("this needs symbols (load_symbols) to find the function's start")
+    if not disasm.available():
+        raise ValueError("this needs capstone (pip install capstone) to follow the function's stack")
+    sym = fb[0]
+    code = _read_lin(v, r, sym.linear, eip - sym.linear + 16)
+    return sym, disasm.stack_depth(code, r["eip"] - (eip - sym.linear), r["eip"], bits)
+
+
+def _return_address(v: VM, r: dict, bits: int, eip: int, stack: int) -> tuple[int, str, int]:
+    """Where the current function returns to (linear), how that was found, and the linear address
+    of the return-address slot (which identifies this call of the function)."""
+    sym, depth = _depth_here(v, r, bits, eip)
+    if depth is None:
+        raise ValueError(f"couldn't follow the stack from {sym.short} to here; use breakpoint_set on the "
+                         "caller (debug_where lists likely callers)")
+    w = bits // 8
+    raw = _read_lin(v, r, (stack + depth) & 0xFFFFFFFF, 2 * w)
+    off = int.from_bytes(raw[:w], "little")
+    sel = int.from_bytes(raw[w:w + 2], "little")
+    real = x86.mode(r) in ("real", "virtual-8086")
+    tries = []
+    far_first = "__near" not in sym.name
+    for far in ((True, False) if far_first else (False, True)):
+        if far and real:
+            lin = sel * 16 + off
+        elif far:
+            try:
+                lin = (_segment_base(v, _pm_regs(v), sel)[0] + off) & 0xFFFFFFFF
+            except (ValueError, AutomationError, KeyError):
+                continue
+        else:
+            lin = (r["cs_base"] + off) & 0xFFFFFFFF
+        try:
+            before = _read_lin(v, r, lin - 7, 7)
+        except (ValueError, AutomationError):
+            continue
+        if disasm.call_ending_at(before, off, bits) is not None:
+            return lin, f"{'far' if far else 'near'} return address at [sp+{depth:#x}]", stack + depth
+        tries.append(f"{lin:#x}")
+    raise ValueError(f"the word(s) at [sp+{depth:#x}] in {sym.short} don't point after a call "
+                     f"(tried {', '.join(tries) or 'nothing'}); the stack sweep may be wrong here")
+
+
+@tool()
+def step_over(timeout_ms: int = 10000) -> str:
+    """One instruction, but a call or INT runs to its end: the CPU stops at the instruction after
+    it, in this call of the function (a recursive call reaching the same place doesn't count).
+    Stops the CPU first if it's running; afterwards it stays stopped. Reports where."""
+    v, g = _debugger()
+    _stop_cpu(v, g)
+    r, bits, eip, stack = _frame_state(v)
+    i = _insn_at(v, r, bits, eip)
+    if i.is_call or i.text.startswith(("int ", "into")):
+        why = _run_to(v, g, {eip + i.size}, lambda e, sp: sp >= stack, timeout_ms)
+        if why is None:
+            return f"the {i.text.split()[0]} didn't return within {timeout_ms} ms; " + _where(v, g)
+        return _stop_report(v, f"stepped over {i.text}" if why == "target" else why)
+    _single_step(v, g)
+    return _stop_report(v, f"stepped {i.text}")
+
+
+@tool()
+def finish(timeout_ms: int = 10000) -> str:
+    """Run until the current function returns, and stop in its caller just after the call. The
+    return address comes from following the function's stack from its start (needs load_symbols,
+    unless the CPU is at the function's first instruction, and capstone). Stops the CPU first if
+    it's running; afterwards it stays stopped."""
+    v, g = _debugger()
+    _stop_cpu(v, g)
+    r, bits, eip, stack = _frame_state(v)
+    ret, how, slot = _return_address(v, r, bits, eip, stack)
+    why = _run_to(v, g, {ret}, lambda e, sp: sp > slot, timeout_ms)
+    if why is None:
+        return f"didn't return within {timeout_ms} ms (to {ret:#x}, {how}); " + _where(v, g)
+    return _stop_report(v, f"returned ({how})" if why == "target" else why)
+
+
+@tool()
+def next_line(timeout_ms: int = 10000) -> str:
+    """Run to the start of the next source line in this function, stepping over calls: the next
+    line by the code, so a loop goes back to its top. If the function returns first, stop in the
+    caller just after the call. Needs a map with line numbers (Borland /l, Open Watcom DWARF) and
+    capstone. Stops the CPU first if it's running; afterwards it stays stopped."""
+    v, g = _debugger()
+    t = _symbols(v)
+    if t is None or not t.lines:
+        raise ValueError("next_line needs line numbers: load_symbols with a Borland /l map, or an Open "
+                         "Watcom map with its DWARF debug information next to it")
+    _stop_cpu(v, g)
+    r, bits, eip, stack = _frame_state(v)
+    fb = t.function_bounds(eip)
+    if fb is None:
+        raise ValueError(f"linear {eip:#x} is outside the loaded symbols")
+    sym, end = fb
+    targets = set(t.lines_between(sym.linear, end))
+    if not targets:
+        raise ValueError(f"{sym.short} has no line numbers (a library function?): use step_over or finish")
+    here = t.line_at(eip)
+    note = ""
+    ret = slot = None
+    try:
+        ret, _, slot = _return_address(v, r, bits, eip, stack)
+        targets.add(ret)
+    except ValueError as e:
+        note = f" (if it returns first it won't stop: {e})"
+
+    def same_call(e: int, sp: int) -> bool:
+        if slot is None:
+            return True                     # can't tell calls apart: take the first hit
+        if e == ret and sp > slot:
+            return True                     # back in the caller (inside this function, if recursive)
+        rr, b, _, _ = _frame_state(v)
+        _, d = _depth_here(v, rr, b, e)
+        return d is None or sp + d == slot  # this call's return-address slot, not a recursive one's
+    why = _run_to(v, g, targets, same_call, timeout_ms)
+    if why is None:
+        return f"no next line within {timeout_ms} ms{note}; " + _where(v, g)
+    if why != "target":
+        return _stop_report(v, why)
+    _, _, now, now_sp = _frame_state(v)
+    now_line = t.line_at(now)
+    left = now == ret and slot is not None and now_sp > slot
+    return _stop_report(v, (f"returned from {sym.short}" if left else f"next line, from {here}") +
+                        (f" to {now_line}" if now_line else ""))
+
+
 @tool()
 def debug_continue() -> str:
     """Let the CPU go on after a breakpoint or step_instructions, so step, press_keys, dos_run and

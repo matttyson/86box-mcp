@@ -198,6 +198,21 @@ class SymbolTable:
         s, d = hit
         return s.short + (f"+{d:#x}" if d else "")
 
+    def function_bounds(self, linear: int) -> tuple[Symbol, int] | None:
+        """The symbol linear is in, and where the next symbol starts (the end of its code)."""
+        i = bisect.bisect_right(self._keys, linear) - 1
+        if i < 0:
+            return None
+        start = self._keys[i]
+        j = bisect.bisect_right(self._keys, start)
+        return self.symbols[i], (self._keys[j] if j < len(self._keys) else start + 0x10000)
+
+    def lines_between(self, start: int, end: int) -> list[int]:
+        """The addresses where a source line's code starts, in start..end."""
+        lo = bisect.bisect_left(self._line_keys, start)
+        hi = bisect.bisect_left(self._line_keys, end)
+        return sorted(set(self._line_keys[lo:hi]))
+
     def line_at(self, linear: int, max_distance: int = 0x400) -> str | None:
         """The source line whose code holds linear ("FILE.CPP:19"), if the map had line numbers.
         None past the end of the function the line is in, or max_distance after the line's start."""

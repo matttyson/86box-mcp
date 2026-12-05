@@ -184,3 +184,23 @@ def test_code_like_sifts_return_addresses():
     assert t.code_like(first + 0x200)
     assert not t.code_like(first - 0x2000)
     assert not t.code_like((0x24D + 0x1000) * 16 + 0x94 + 0xD287)    # far past the last symbol
+
+
+@pytest.mark.skipif(not disasm.available(), reason="capstone not installed")
+def test_stack_depth_through_prologues_and_exits():
+    # Open Watcom -ox: push bx; mov bx,ax; mov ds,dx; mov ax,[bx]; add ax,[bx+2]; pop bx; retf
+    ox = bytes.fromhex("5389c38eda8b070347025bcb")
+    assert [disasm.stack_depth(ox, 0, a, 16) for a in (0, 1, 10, 11)] == [0, 2, 2, 0]
+    # -d2: push bx; push bp; mov bp,sp; sub sp,6; mov [bp-6],ax; mov sp,bp; pop bp; pop bx; retf
+    d2 = bytes.fromhex("535589e583ec068946fa89ec5d5bcb")
+    assert [disasm.stack_depth(d2, 0x100, 0x100 + a, 16) for a in (2, 7, 10, 12, 14)] == [4, 10, 10, 4, 0]
+    # an exit in the middle: push bx; test ax,ax; je L; pop bx; ret; L: mov ax,1; pop bx; ret
+    mid = bytes.fromhex("5385c074025bc3b801005bc3")
+    assert [disasm.stack_depth(mid, 0, a, 16) for a in (5, 7, 10, 11)] == [2, 2, 2, 0]
+    # push cs; call near (a far call made near): no net change once it returns
+    pc = bytes.fromhex("0ee8000090")
+    assert disasm.stack_depth(pc, 0, 4, 16) == 0
+    # enter/leave, and 32-bit pushes
+    assert disasm.stack_depth(bytes.fromhex("c8080000" "90" "c9c3"), 0, 4, 16) == 10
+    assert disasm.stack_depth(bytes.fromhex("c8080000" "90" "c9c3"), 0, 6, 16) == 0
+    assert disasm.stack_depth(bytes.fromhex("5653" "90"), 0, 2, 32) == 8

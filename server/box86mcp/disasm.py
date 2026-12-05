@@ -6,6 +6,7 @@ functions are code-segment offsets (IP/EIP), so branch targets read as the progr
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 try:
@@ -78,4 +79,95 @@ def call_ending_at(code: bytes, end: int, bits: int) -> Insn | None:
         insns = decode(code[-size:], end - size, bits, 1)
         if insns and insns[0].size == size and insns[0].is_call:
             return insns[0]
+    return None
+
+
+_REG32 = ("eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp")
+_REG16 = ("ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "cs", "ds", "es", "ss", "fs", "gs")
+_JUMP = re.compile(r"^(j\w+|loop\w*)\s+(0x[0-9a-f]+|\d+)$")
+
+
+def _operand_size(text: str, bits: int) -> int:
+    """Bytes a push or pop moves: the operand's size, else the code's default."""
+    arg = text.split(None, 1)[1] if " " in text else ""
+    if "dword" in arg or arg in _REG32:
+        return 4
+    if "word ptr" in arg or arg in _REG16:
+        return 2
+    return bits // 8
+
+
+def stack_depth(code: bytes, start: int, target: int, bits: int) -> int | None:
+    """How many bytes the code from start (a function's entry, where the return address is at
+    [sp]) has pushed by the time it reaches target: the return address is then at [sp + that].
+    A straight sweep of compiled code: pushes, pops, sub/add sp, enter/leave, and mov bp, sp /
+    mov sp, bp. Code after a ret or jmp continues from the depth at a jump to it, so exit paths
+    in the middle don't throw it off. None if the sweep can't reach target or loses track."""
+    if _cs is None:
+        return None
+    w = bits // 8
+    depth, bp_depth, alive = 0, None, True
+    at_target: dict[int, int] = {}
+    prev = ""
+    for i in _engine(bits).disasm(code[:target - start + 16], start):
+        if i.address == target:
+            return depth if alive else at_target.get(i.address)
+        if i.address > target:
+            return None
+        if i.address in at_target:
+            depth, alive = at_target[i.address], True
+        if not alive:
+            prev = ""
+            continue
+        text = f"{i.mnemonic} {i.op_str}".strip()
+        m, ops = i.mnemonic, i.op_str.replace(" ", "")
+        if m == "push":
+            depth += _operand_size(text, bits)
+        elif m == "pop":
+            depth -= _operand_size(text, bits)
+        elif m in ("pushf", "pushfd", "pushfw"):
+            depth += 4 if m == "pushfd" else 2 if (m == "pushfw" or bits == 16) else 4
+        elif m in ("popf", "popfd", "popfw"):
+            depth -= 4 if m == "popfd" else 2 if (m == "popfw" or bits == 16) else 4
+        elif m in ("pusha", "pushaw", "pushal", "pushad"):
+            depth += 32 if m in ("pushal", "pushad") or (m == "pusha" and bits == 32) else 16
+        elif m in ("popa", "popaw", "popal", "popad"):
+            depth -= 32 if m in ("popal", "popad") or (m == "popa" and bits == 32) else 16
+        elif m == "sub" and ops.split(",")[0] in ("sp", "esp"):
+            try:
+                depth += int(ops.split(",")[1], 0)
+            except ValueError:
+                return None                         # sub sp, register: unknown
+        elif m == "add" and ops.split(",")[0] in ("sp", "esp"):
+            try:
+                depth -= int(ops.split(",")[1], 0)
+            except ValueError:
+                return None
+        elif m == "mov" and ops in ("bp,sp", "ebp,esp"):
+            bp_depth = depth
+        elif m == "mov" and ops in ("sp,bp", "esp,ebp"):
+            if bp_depth is None:
+                return None
+            depth = bp_depth
+        elif m == "enter":
+            bp_depth = depth + w
+            depth += w + int(i.op_str.split(",")[0], 0)
+        elif m == "leave":
+            if bp_depth is None:
+                return None
+            depth = bp_depth - w
+        elif m in ("call", "lcall") and prev == "push cs":
+            depth -= 2                              # push cs; call near: a far call the callee retf's
+        elif m in ("ret", "retf", "iret", "iretd", "jmp", "ljmp"):
+            if m == "jmp":
+                jm = re.match(r"^(0x[0-9a-f]+|\d+)$", i.op_str)
+                if jm:
+                    at_target.setdefault(int(jm[1], 0), depth)
+            alive = False
+        jm = _JUMP.match(text)
+        if jm:
+            at_target.setdefault(int(jm[2], 0), depth)
+        prev = text
+        if depth < 0:
+            return None
     return None
