@@ -36,6 +36,10 @@ the cases above, and say why.
   by default on Windows), `debugger`, and `binary` (see below).
 - `vm_stop()` powers off. `vm_stop(soft=True)` presses the power button and lets an ACPI guest
   (Windows 98) shut down first.
+- `vm_restart(commands=[...], wait_text=...)` reboots a stuck guest and runs commands to get back to
+  a known point (e.g. `["CD \OWDBG", "SERSERV -TR=STD"]`, `wait_text="Press 'q'"`: the last command is
+  only typed when `wait_text` is given). Serial peers and cables stay attached (same pty path, TCP
+  port, trace and log); `relaunch=True` restarts 86Box itself, keeping them too.
 - `vm_status` (time, frames, held), `vm_info` (machine, CPU, RAM, cards, media, reset counts,
   `speed_percent`). A `soft_resets` count that rises on its own usually means a crash or triple
   fault.

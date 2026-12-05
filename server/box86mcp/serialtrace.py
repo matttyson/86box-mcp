@@ -66,6 +66,11 @@ class SerialTrace:
         text = who + " " + " ".join(f"{k.upper()}={int(v)}" for k, v in state)
         self._add(Event(ms, time.monotonic() - self.t0, "lines", text=text))
 
+    def note(self, ms: int, text: str) -> None:
+        """A marker in the trace, such as a restart of the VM."""
+        self._add(Event(ms, time.monotonic() - self.t0, "lines", text=text))
+        self.lines.clear()           # report every line state afresh after it
+
     @staticmethod
     def format(ev: Event, ascii: bool = True) -> str:
         head = f"{ev.ms:10d} {ev.host:9.3f} {ev.tag:>6}"

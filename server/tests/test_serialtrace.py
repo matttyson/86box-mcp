@@ -156,3 +156,50 @@ def test_released_vm_pty_round_trip(tmp_path, server):
         assert "<COM1 61" in server.serial_trace(last=0)
     finally:
         os.close(fd)
+
+
+def _read_until(fd, want: bytes, timeout_s: float = 10.0) -> bytes:
+    got = b""
+    end = time.monotonic() + timeout_s
+    while want not in got and time.monotonic() < end:
+        try:
+            got += os.read(fd, 4096)
+        except BlockingIOError:
+            time.sleep(0.01)
+    return got
+
+
+def test_vm_restart_keeps_serial_peer(tmp_path, server):
+    """vm_restart reboots a VM stuck with its console on COM1 (CTTY: the keyboard is dead, like a
+    debug server waiting for a debugger that died), runs commands, and the same pty peer (path,
+    open file, log) carries on: after a hard reset, and after relaunching 86Box, held and released."""
+    import tty
+    server.vm_start(str(make_dos_vm(tmp_path / "vm")), serial=[1])
+    assert "found" in server.wait_for_text("C:\\>", 60000)
+    link, log = tmp_path / "com1", tmp_path / "com1.log"
+    server.serial_attach(peer="pty", link=str(link), log=str(log))
+    fd = os.open(link, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        tty.setraw(fd)
+        server.dos_run("MODE COM1:9600,N,8,1")
+        server.type_text("CTTY COM1\n")
+        server.step(500)
+        out = server.vm_restart(commands=["MODE COM1:9600,N,8,1", "ECHO READY1>COM1"])
+        assert out.startswith("hard reset; kept pty on COM1"), out
+        assert b"READY1" in _read_until(fd, b"READY1")
+
+        server.release()
+        out = server.vm_restart(relaunch=True, commands=["MODE COM1:9600,N,8,1", "ECHO READY2>COM1"])
+        assert out.startswith("relaunched 86Box") and "released again" in out, out
+        assert not server.vm_status()["held"]
+        assert b"READY2" in _read_until(fd, b"READY2")
+        server.hold()
+
+        # A last command that doesn't return to the prompt, waited on by its text.
+        out = server.vm_restart(commands=["CTTY COM1"], wait_text="CTTY COM1")
+        assert "'CTTY COM1' showing" in out, out
+        trace = server.serial_trace(last=0)
+        assert "restart (hard reset)" in trace and "restart (relaunched 86Box" in trace
+        assert log.read_text().count("restart (") == 3
+    finally:
+        os.close(fd)

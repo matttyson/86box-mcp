@@ -492,6 +492,105 @@ def vm_stop(power_off: bool = True, soft: bool = False, timeout_s: int = 60) -> 
 
 
 @tool()
+def vm_restart(commands: list[str] | None = None, wait_text: str | None = None, relaunch: bool = False,
+               timeout_ms: int = 60000) -> str:
+    """Reboot the VM and get it back to a known point, keeping what is attached to its COM ports.
+
+    For when a program in the guest is stuck (a debug server left waiting by a debugger that died):
+    one call instead of stopping, starting, re-attaching serial peers and retyping commands.
+
+    By default a hard reset (power cycle) inside the same 86Box: serial_attach peers and serial_link
+    cables stay as they are, so a pty keeps its path, a TCP peer its port, and the trace and its log
+    file carry on (with a "restart" marker). relaunch=True exits 86Box and starts it again with the
+    same options (binary, window, debugger, serial ports) and hands the same peers and cables to the
+    new process: use it if 86Box itself is wedged, or after editing 86box.cfg. With the debugger, a
+    reset keeps breakpoints and loaded symbols (but a program may load at another segment after the
+    reboot: load_symbols again); a relaunch starts with none.
+
+    commands: DOS commands to run once the prompt is back, each waiting for the prompt to return.
+    wait_text: text to wait for at the end instead; with commands, the last one is only typed, not
+    waited on, for a program that doesn't return (a server: `serserv -tr=std`, wait_text="Press 'q'").
+    Without either, it waits for a DOS prompt. Booting and commands run held; a VM that was released
+    is released again at the end. timeout_ms (emulated) applies to each wait.
+    """
+    global _vm, _held
+    from .vm import AttachedVM
+
+    v = vm()
+    was_held = _held
+    name = _current
+    if not was_held:
+        hold()
+    peers = {k: e for k, e in _serial_peers.items() if k[0] == name}
+    links = [l for l in _serial_links if any(e.vm_name == name for e in l)]
+    if relaunch:
+        if isinstance(v, AttachedVM):
+            raise ValueError("relaunch needs a VM this server started; reset (the default) works on attached ones")
+        opts = dict(held=True, window=v.windowed, debugger=v.gdb is not None,
+                    serial_ports=sorted(v.serial_ports), com1_log=1 in v.serial_logs and 1 not in v.serial_ports)
+        for k in peers:
+            del _serial_peers[k]         # kept open: they move to the new process
+        for l in links:
+            _serial_links.remove(l)
+        try:
+            v.stop()
+            _vm = v = VM(v.vm_dir, binary=v.binary)
+            v.start(**opts)
+            _held = True
+        finally:
+            _serial_peers.update(peers)
+            _serial_links.extend(links)
+        for (_, port), end in peers.items():
+            end.next, end.carry, end.lines = v.auto.serial_out(port, 0, 1)["pos"], b"", None
+        for l in links:
+            for end in l:
+                if end.vm_name == name:
+                    end.next, end.carry = v.auto.serial_out(end.port, 0, 1)["pos"], b""
+        _ensure_serial_pump_thread()
+        how = f"relaunched 86Box ({v.binary})"
+    else:
+        v.auto.call("reset hard")
+        how = "hard reset"
+        # The old screen (and its prompt) lasts until the video BIOS clears it: don't take it for the new one.
+        waited = 0
+        while _at_prompt(v) is not None and waited < 10000:
+            _advance(50)
+            waited += 50
+    ms = v.auto.status().get("ms", 0)
+    for end in peers.values():
+        end.trace.note(ms, f"restart ({how})")
+    for l in links:
+        l[0].trace.note(ms, f"restart of {name} ({how})")
+
+    steps = []
+    cmds = list(commands or [])
+    last = cmds.pop() if cmds and wait_text else None
+    for cmd in cmds:
+        out = dos_run(cmd, timeout_ms=timeout_ms)
+        if out.startswith(("NOT TYPED", "TIMED OUT")):
+            raise AutomationError(f"after the {how}, {cmd!r}: {out}")
+        steps.append(cmd)
+    if last is not None:
+        if not _wait_prompt(v, timeout_ms):
+            raise AutomationError(f"after the {how}, no DOS prompt to type {last!r} at:\n{_screen_or_note(v)}")
+        _type(last + "\n", 40)
+        steps.append(last)
+    if wait_text:
+        if not wait_for_text(wait_text, timeout_ms).startswith("found"):
+            raise AutomationError(f"after the {how}, {wait_text!r} didn't appear within {timeout_ms} ms:\n"
+                                  f"{_screen_or_note(v)}")
+    elif not steps and not _wait_prompt(v, timeout_ms):
+        raise AutomationError(f"after the {how}, no DOS prompt within {timeout_ms} ms:\n{_screen_or_note(v)}")
+    if not was_held:
+        release()
+    kept = [f"{e.peer.kind} on COM{p}" for (_, p), e in peers.items()] + \
+        [f"link {l[0].vm_name} COM{l[0].port} - {l[1].vm_name} COM{l[1].port}" for l in links]
+    return (f"{how}" + (f"; kept {', '.join(kept)}" if kept else "") +
+            (f"; ran {steps}" if steps else "") + (f"; {wait_text!r} showing" if wait_text else "; at the prompt") +
+            ("; released again" if not was_held else "") + f"\n{_screen_or_note(v)}")
+
+
+@tool()
 def vm_status() -> dict:
     """Emulated time, frame count, held state, video mode, and the tail of the 86Box log."""
     v = vm()
@@ -1745,6 +1844,17 @@ def dos_run(command: str, timeout_ms: int = 30000, poll_ms: int = 100, wait_for_
         if scr is not None:
             return scr.render()
     return f"TIMED OUT after {timeout_ms} ms emulated; still running or waiting for input.\n{_screen_or_note(v)}"
+
+
+def _wait_prompt(v: VM, timeout_ms: int, poll_ms: int = 100) -> bool:
+    """Run until a DOS prompt shows, for up to timeout_ms emulated. Whether one does."""
+    waited = 0
+    while _at_prompt(v) is None:
+        if waited >= timeout_ms:
+            return False
+        _advance(poll_ms)
+        waited += poll_ms
+    return True
 
 
 def _at_prompt(v: VM):
