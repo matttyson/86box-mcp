@@ -75,6 +75,7 @@ class SerialTrace:
         self.decoded_dropped = 0
         self.count = 0
         self.decoder = None
+        self.last_ms: dict[str, int | None] = {"tx": None, "rx": None}   # emulated ms of the latest bytes
         if self.file:
             self.file.write(f"# emulated_ms host_s direction hex |ascii|   ({tx_tag} out, {rx_tag} in)\n")
         self.set_decoder(decode)
@@ -112,6 +113,7 @@ class SerialTrace:
         if not data:
             return
         host = time.monotonic() - self.t0 if host is None else host
+        self.last_ms[side] = ms
         tag = self.tx_tag if side == "tx" else self.rx_tag
         self._add(Event(ms, host, tag, bytes(data)))
         if self.decoder is not None:

@@ -88,6 +88,9 @@ the cases above, and say why.
   trouble (NAK of an intact block = the receiver lost it, resends, CRC errors, speed sync); repeats fold
   into one line. `view="raw"|"decoded"|"both"`; `serial_decode_log(log, decode)` decodes a log file
   afterwards. New decoders: a module in `server/box86mcp/decoders/` (see its `__init__.py`).
+  `wait_for_serial_idle(quiet_ms=500)` runs until the line has been quiet that long and shows the last
+  records: "waiting for the other end" vs "busy" (after a debugger's Go: program running, or stopped
+  and talking). `after_traffic=True` first waits for traffic to start; `direction="out"|"in"`.
 - **DOS:** `dos_run("command")` waits for a DOS prompt (so it's safe straight after `vm_start`), types
   the command and waits for the prompt to return. `dos_install_files` copies onto C:
   while the VM is stopped, and `dos_get_files` copies back out (wildcards, e.g. a build's `*.MAP`);

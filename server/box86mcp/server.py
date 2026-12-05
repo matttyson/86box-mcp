@@ -159,7 +159,23 @@ def _advance(ms: int) -> None:
     if _held:
         _step(ms)
     else:
-        time.sleep(ms / 1000)
+        _sleep_pumping(ms / 1000)
+
+
+def _sleep_pumping(seconds: float) -> None:
+    """Sleep while a released VM runs. A tool holds the server lock, which the serial pump thread
+    needs, so pump the released VMs' serial peers and links here meanwhile."""
+    end = time.monotonic() + seconds
+    while True:
+        if _serial_peers or _serial_links:
+            with _lock:          # a tool holds it already; a direct Python caller may not
+                free = [(n, st) for n, st in _running_states() if not st.held and _has_serial(n)]
+                if free:
+                    _pump_serial(free)
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(left, 0.001 if (_serial_peers or _serial_links) else left))
 
 
 def _step(ms: int) -> dict:
@@ -1018,17 +1034,7 @@ def serial_trace(port: int = 1, last: int = 40, since_ms: int | None = None, asc
     view: "decoded", "raw" (the hex chunks), "both" interleaved, or "auto" (decoded when a decoder
     is on, else raw).
     """
-    name = _current
-    trace = None
-    end = _serial_peers.get((name, port))
-    if end is not None:
-        trace = end.trace
-    else:
-        for link in _serial_links:
-            if any((e.vm_name, e.port) == (name, port) for e in link):
-                trace = link[0].trace
-    if trace is None:
-        raise ValueError(f"nothing attached to {name} COM{port}: use serial_attach or serial_link first")
+    trace = _trace_for(_current, port)
     if decode is not None:
         trace.set_decoder(decode)
     rows = trace.read(last, since_ms, ascii, lines, view)
@@ -1043,6 +1049,65 @@ def serial_trace(port: int = 1, last: int = 40, since_ms: int | None = None, asc
     if clear:
         trace.clear()
     return head + "\n" + ("\n".join(rows) if rows else "(no traffic yet)")
+
+
+def _trace_for(name: str, port: int) -> serialtrace.SerialTrace:
+    end = _serial_peers.get((name, port))
+    if end is not None:
+        return end.trace
+    for link in _serial_links:
+        if any((e.vm_name, e.port) == (name, port) for e in link):
+            return link[0].trace
+    raise ValueError(f"nothing attached to {name} COM{port}: use serial_attach or serial_link first")
+
+
+_DIRECTIONS = {"any": ("tx", "rx"), "out": ("tx",), "in": ("rx",)}
+
+
+@tool()
+def wait_for_serial_idle(port: int = 1, quiet_ms: int = 500, direction: str = "any", after_traffic: bool = False,
+                         timeout_ms: int = 30000) -> str:
+    """Run until the line on a COM port with a serial_attach peer or serial_link has been quiet for
+    quiet_ms of emulated time, and say what came last. Tells "waiting for the other end" from "busy":
+    e.g. after a debugger's Go, whether the program is running (the line stays quiet) or stopped at
+    a breakpoint (the debugger's requests and the replies, then quiet again).
+
+    direction: "any" (default), "out" (the guest sending; end A on a link) or "in" (bytes reaching
+    the guest; end B's output). Quiet time counts from the latest bytes that way, even before this
+    call: a line already quiet long enough returns at once, unless after_traffic=True, which first
+    waits for at least one byte that way (to let an exchange you just started begin and finish).
+    Held: exact, in steps of the lockstep quantum. Released: in host time while the VM runs.
+    Returns the quiet time and the last records (decoded, if a decoder is on; see serial_trace).
+    """
+    if direction not in _DIRECTIONS:
+        raise ValueError("direction must be any, out or in")
+    v = vm()
+    trace = _trace_for(_current, port)
+    sides = _DIRECTIONS[direction]
+    start = v.auto.status()["ms"]
+    seen = {s: trace.last_ms[s] for s in sides}
+
+    def last() -> int | None:
+        times = [t for t in (trace.last_ms[s] for s in sides) if t is not None]
+        return max(times) if times else None
+
+    def moved() -> bool:
+        return any(trace.last_ms[s] != seen[s] for s in sides)
+
+    poll = _quantum_ms
+    while True:
+        now = v.auto.status()["ms"]
+        quiet_since = max(start, last() or start) if after_traffic else (last() if last() is not None else start)
+        if (not after_traffic or moved()) and now - quiet_since >= quiet_ms:
+            tail = "\n".join(trace.read(8))
+            what = f"last bytes {'either way' if direction == 'any' else direction} at {last()} ms" \
+                if last() is not None else "no bytes yet"
+            return f"quiet for {now - quiet_since} ms at t={now}ms ({what})\n{tail}"
+        if now - start >= timeout_ms:
+            state = "no traffic came" if after_traffic and not moved() else \
+                f"still busy: last bytes at {last()} ms"
+            return f"TIMED OUT after {timeout_ms} ms ({state})\n" + "\n".join(trace.read(8))
+        _advance(poll)
 
 
 @tool()

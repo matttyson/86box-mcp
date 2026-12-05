@@ -231,3 +231,36 @@ def test_decode_live(tmp_path, server):
     text = server.serial_decode_log(str(log), "text", last=0)
     assert "HELLO WORLD" in text and "SECOND LINE" in text
     assert log.read_text().count(" = HELLO WORLD") == 1       # decoded lines are in the log too
+
+
+def test_wait_for_serial_idle(tmp_path, server):
+    """Quiet vs busy: DIR > COM1 at 1200 baud keeps the line busy for seconds; the wait returns
+    once it has been quiet, held and released (where the wait itself has to keep the pty pumped)."""
+    import re
+    server.vm_start(str(make_dos_vm(tmp_path / "vm")), serial=[1])
+    assert "found" in server.wait_for_text("C:\\>", 60000)
+    server.serial_attach(peer="pty", decode="text")
+    fd = os.open(server.serial_status()[0]["path"], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        server.dos_run("MODE COM1:1200,N,8,1")
+        out = server.wait_for_serial_idle(quiet_ms=200)
+        assert out.startswith("quiet for") and "no bytes yet" in out, out
+        assert "no traffic came" in server.wait_for_serial_idle(after_traffic=True, timeout_ms=500)
+
+        server.type_text("DIR > COM1\n")
+        busy = server.wait_for_serial_idle(direction="out", quiet_ms=2000, timeout_ms=1000)
+        assert busy.startswith("TIMED OUT") and "still busy" in busy, busy
+        t0 = server.vm_status()["ms"]
+        out = server.wait_for_serial_idle(direction="out", quiet_ms=300, after_traffic=True, timeout_ms=30000)
+        assert out.startswith("quiet for"), out
+        assert "bytes free" in out.splitlines()[-1], out              # it waited for the whole listing
+        assert "bytes free" in _read_until(fd, b"bytes free", 2).decode("latin-1")
+
+        server.type_text("DIR > COM1\n")
+        server.release()
+        out = server.wait_for_serial_idle(direction="out", quiet_ms=300, after_traffic=True, timeout_ms=30000)
+        assert out.startswith("quiet for"), out
+        assert re.search(r"COM1> = .*bytes free", out), out
+        assert "bytes free" in _read_until(fd, b"bytes free", 2).decode("latin-1")
+    finally:
+        os.close(fd)
