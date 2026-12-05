@@ -2987,15 +2987,18 @@ def _depth_here(v: VM, r: dict, bits: int, eip: int) -> tuple[object, int | None
     return sym, disasm.stack_depth(code, r["eip"] - (eip - sym.linear), r["eip"], bits)
 
 
-def _return_address(v: VM, r: dict, bits: int, eip: int, stack: int) -> tuple[int, str, int]:
-    """Where the current function returns to (linear), how that was found, and the linear address
-    of the return-address slot (which identifies this call of the function)."""
+def _caller_frame(v: VM, r: dict, bits: int, eip: int, stack: int) -> dict:
+    """The frame the current function returns to: lin (linear return address), cs and off (its
+    CS:IP), cs_base, sp (the caller's stack top once the return address is popped; a callee that
+    also pops its arguments, ret n, leaves it lower), slot (the return address's own linear
+    address, which identifies this call), how (a description). ValueError if it can't be found."""
     sym, depth = _depth_here(v, r, bits, eip)
     if depth is None:
         raise ValueError(f"couldn't follow the stack from {sym.short} to here; use breakpoint_set on the "
                          "caller (debug_where lists likely callers)")
     w = bits // 8
-    raw = _read_lin(v, r, (stack + depth) & 0xFFFFFFFF, 2 * w)
+    slot = (stack + depth) & 0xFFFFFFFF
+    raw = _read_lin(v, r, slot, 2 * w)
     off = int.from_bytes(raw[:w], "little")
     sel = int.from_bytes(raw[w:w + 2], "little")
     real = x86.mode(r) in ("real", "virtual-8086")
@@ -3003,23 +3006,134 @@ def _return_address(v: VM, r: dict, bits: int, eip: int, stack: int) -> tuple[in
     far_first = "__near" not in sym.name
     for far in ((True, False) if far_first else (False, True)):
         if far and real:
-            lin = sel * 16 + off
+            base = sel * 16
         elif far:
             try:
-                lin = (_segment_base(v, _pm_regs(v), sel)[0] + off) & 0xFFFFFFFF
+                base = _segment_base(v, _pm_regs(v), sel)[0]
             except (ValueError, AutomationError, KeyError):
                 continue
         else:
-            lin = (r["cs_base"] + off) & 0xFFFFFFFF
+            base = r["cs_base"]
+        lin = (base + off) & 0xFFFFFFFF
         try:
             before = _read_lin(v, r, lin - 7, 7)
         except (ValueError, AutomationError):
             continue
         if disasm.call_ending_at(before, off, bits) is not None:
-            return lin, f"{'far' if far else 'near'} return address at [sp+{depth:#x}]", stack + depth
+            return {"lin": lin, "cs": sel if far else r["cs"], "off": off, "cs_base": base,
+                    "sp": (slot + (2 * w if far else w)) & 0xFFFFFFFF, "slot": slot,
+                    "how": f"{'far' if far else 'near'} return address at [sp+{depth:#x}]"}
         tries.append(f"{lin:#x}")
     raise ValueError(f"the word(s) at [sp+{depth:#x}] in {sym.short} don't point after a call "
                      f"(tried {', '.join(tries) or 'nothing'}); the stack sweep may be wrong here")
+
+
+def _return_address(v: VM, r: dict, bits: int, eip: int, stack: int) -> tuple[int, str, int]:
+    """Where the current function returns to (linear), how that was found, and the linear address
+    of the return-address slot (which identifies this call of the function)."""
+    f = _caller_frame(v, r, bits, eip, stack)
+    return f["lin"], f["how"], f["slot"]
+
+
+def _frame_line(v: VM, n: int, cs: int, off: int, lin: int, bits: int) -> str:
+    where = _sym_name(v, lin)
+    addr = f"{cs:04x}:{off:04x}" if bits == 16 else f"{cs:04x}:{off:08x}"
+    return f"#{n:<2d} {addr} (linear {lin:#x})" + (f" {where}" if where else "")
+
+
+@tool()
+def backtrace(max_frames: int = 32) -> str:
+    """The call stack, innermost first: each function with the source line it's at (with line
+    numbers loaded), found call by call by following each function's stack from its start, as
+    finish does, so no BP chain or debug frame data are needed and no stale return addresses
+    show. Needs load_symbols and capstone. Stops where a frame can't be followed (code without
+    symbols, such as the C startup, or a stack sweep that loses track), and says why. Stops the
+    CPU first if it's running; afterwards it stays stopped."""
+    v, g = _debugger()
+    _stop_cpu(v, g)
+    if _symbols(v) is None:
+        raise ValueError("backtrace needs symbols: load_symbols (or break_at_program_start) first")
+    r, bits, eip, stack = _frame_state(v)
+    frame = dict(r)
+    lines = [_frame_line(v, 0, r["cs"], r["eip"], eip, bits)]
+    seen = set()
+    for n in range(1, max_frames):
+        try:
+            f = _caller_frame(v, frame, bits, eip, stack)
+        except ValueError as e:
+            lines.append(f"    (stops here: {e})")
+            break
+        if (f["slot"], f["lin"]) in seen or f["sp"] <= stack:
+            lines.append("    (stops here: the stack doesn't move outward)")
+            break
+        seen.add((f["slot"], f["lin"]))
+        lines.append(_frame_line(v, n, f["cs"], f["off"], f["lin"], bits))
+        frame = dict(frame, cs=f["cs"], eip=f["off"], cs_base=f["cs_base"])
+        eip, stack = f["lin"], f["sp"]
+        if _symbols(v).function_bounds(eip) is None or _symbols(v).lookup(eip) is None:
+            lines.append("    (stops here: no symbol for the caller's code)")
+            break
+    else:
+        lines.append(f"    (more frames: max_frames={max_frames})")
+    return "\n".join(lines)
+
+
+@tool()
+def disassemble(addr: int | str | None = None, count: int = 20, bits: int | None = None) -> str:
+    """Instructions from addr (by default the CPU's EIP): a number (linear), "seg:off", a symbol
+    ("fact", "TWindow::zoom+0x10") or a source line ("stept.cpp:9"). With symbols loaded, function
+    starts are labelled, source lines marked, and call and jump targets named. bits (16 or 32)
+    defaults to the size of the code the CPU is running. Up to 200 instructions; needs capstone."""
+    if not 1 <= count <= 200:
+        raise ValueError("count must be 1..200")
+    if not disasm.available():
+        raise ValueError("disassemble needs capstone (pip install capstone)")
+    v = vm()
+    r = v.auto.regs()
+    bits = bits or _code_bits(v, r)
+    if addr is None:
+        lin, seg, off = (r["cs_base"] + r["eip"]) & 0xFFFFFFFF, r["cs"], r["eip"]
+        note = None
+    else:
+        lin, note = _resolve(v, addr)
+        m = _SEGOFF_RE.match(addr.strip()) if isinstance(addr, str) else None
+        real = x86.mode(r) in ("real", "virtual-8086")
+        if m and m[1].lower() not in ("cs", "ds", "es", "ss", "fs", "gs") and real:
+            seg, off = _parse_hex(m[1]), _parse_hex(m[2])
+        elif r["cs_base"] <= lin < r["cs_base"] + (0x10000 if bits == 16 else 0x100000000):
+            seg, off = r["cs"], lin - r["cs_base"]       # in the code segment the CPU is running
+        elif real:
+            seg, off = (lin >> 4) & 0xFFFF, lin & 0xF
+        else:
+            seg, off = None, lin
+    base = (lin - off) & 0xFFFFFFFF
+    code = _read_lin(v, r, lin, count * 15)
+    t = _symbols(v)
+    out = [note] if note else []
+    for i in disasm.decode(code, off, bits, count):
+        a = (base + i.offset) & 0xFFFFFFFF
+        if t is not None:
+            hit = t.lookup(a, 0)
+            if hit is not None:
+                out.append(f"{hit[0].short}:")
+            if t.lines and t.lines_between(a, a + 1):
+                out.append(f"  ; {t.line_at(a)}")
+        text = i.text
+        if t is not None and (i.is_call or text.startswith(("j", "loop"))):
+            tm = re.match(r"^(\w+)\s+(0x[0-9a-f]+|\d+)$", text)
+            lm = re.match(r"^(\w+)\s+(0x[0-9a-f]+|\d+),\s*(0x[0-9a-f]+|\d+)$", text)
+            target = None
+            if lm and x86.mode(r) in ("real", "virtual-8086"):
+                target = int(lm[2], 0) * 16 + int(lm[3], 0)
+            elif tm:
+                target = (base + int(tm[2], 0)) & 0xFFFFFFFF
+            name = t.describe(target) if target is not None else None
+            if name:
+                text += f"  <{name}>"
+        where = (f"{seg:04x}:{i.offset:04x}" if bits == 16 else f"{seg:04x}:{i.offset:08x}") if seg is not None \
+            else f"{a:08x}"
+        out.append(f"  {where}  {i.raw.hex(' '):<20}  {text}")
+    return "\n".join(out)
 
 
 @tool()

@@ -116,7 +116,8 @@ measure the host renderer.
   (`"4118:3aa8"`, `"ds:0bf2"`), or a symbol with an optional offset (`"TWindow::zoom"`,
   `"TProgram::deskTop+4"`). `read_memory`, `write_memory` and `translate_address` take them too.
 - `run_until_break`, `step_instructions(n)`, `debug_where`; and by source: `next_line` (needs line
-  numbers), `step_over` (a call or INT as one step), `finish` (run to the caller). A stop reports the function, the
+  numbers), `step_over` (a call or INT as one step), `finish` (run to the caller). `backtrace` gives the
+  exact call stack with lines; `disassemble(addr)` shows code with names (addr as for breakpoints). A stop reports the function, the
   instructions around EIP (with Capstone installed; a watchpoint marks the one that made the
   access), registers, the top of the stack and the likely callers (return addresses found on the
   stack, so some can be stale).
