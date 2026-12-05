@@ -174,10 +174,13 @@ class SymbolTable:
         d = linear - s.linear
         return (s, d) if d <= max_distance else None
 
-    def covers(self, linear: int, slack: int = 0x1000) -> bool:
-        """Whether linear is near the program: from slack before the first symbol (startup code
-        often has no public name) to 32 KB after the last."""
-        return bool(self._keys) and self._keys[0] - slack <= linear <= self._keys[-1] + 0x8000
+    def code_like(self, linear: int, max_distance: int = 0x4000, slack: int = 0x1000) -> bool:
+        """Whether linear could be inside the program's code: at most max_distance after a symbol,
+        or in the slack before the first symbol (startup code often has no public name). For
+        sifting return addresses out of stack garbage."""
+        if not self._keys:
+            return False
+        return self.lookup(linear, max_distance) is not None or self._keys[0] - slack <= linear < self._keys[0]
 
     def describe(self, linear: int, max_distance: int = 0x10000) -> str | None:
         """"TEditor::formatLine+0x79", or None."""

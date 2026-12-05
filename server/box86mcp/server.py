@@ -2776,7 +2776,7 @@ def _callers(v: VM, r: dict, bits: int, cs_base: int, stack_lin: int, sp: int) -
                 seg = int.from_bytes(stack[i + 2:i + 4], "little")
                 ret = seg * 16 + val
                 t = _symbols(v)
-                plausible = 0x500 <= ret < 0x10FFF0 and (t is None or t.lookup(ret, 0x8000) is not None or t.covers(ret))
+                plausible = 0x500 <= ret < 0x10FFF0 and (t is None or t.code_like(ret))
                 if plausible and seg:
                     reads += 1
                     try:
@@ -2786,14 +2786,16 @@ def _callers(v: VM, r: dict, bits: int, cs_base: int, stack_lin: int, sp: int) -
                             hit = (f"{seg:04x}:{val:04x}", ret, c.text, 4)
                     except (ValueError, AutomationError):
                         pass
-            if hit is None and seg_code is not None and 7 <= val < len(seg_code):
+            t = _symbols(v)
+            if hit is None and seg_code is not None and 7 <= val < len(seg_code) and \
+                    (t is None or t.code_like(cs_base + val)):
                 c = disasm.call_ending_at(seg_code[val - 7:val], val, 16)
                 if c is not None and "lcall" not in c.text:
                     hit = (f"{r['cs']:04x}:{val:04x}", cs_base + val, c.text, 2)
         elif reads < 48:
             ret = (cs_base + val) & 0xFFFFFFFF
             t = _symbols(v)
-            plausible = (t.lookup(ret, 0x8000) is not None or t.covers(ret)) if t is not None else abs(val - r["eip"]) < 0x100000
+            plausible = t.code_like(ret) if t is not None else abs(val - r["eip"]) < 0x100000
             if plausible and val > 7:
                 reads += 1
                 try:

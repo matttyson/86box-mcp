@@ -175,3 +175,12 @@ def test_find_psps_from_memory_blocks():
     block(0x1000, 0x1001, b"LARGECP")
     assert S.find_psps(bytes(mem), "largecp") == [0x1001]
     assert S.find_psps(bytes(mem), "OTHER") == []
+
+
+def test_code_like_sifts_return_addresses():
+    t = S.place(S.parse_map(BORLAND), "LARGECP.MAP", 0x1000)
+    first = (0x238 + 0x1000) * 16 + 0xD          # Point::sum, the first code symbol
+    assert t.code_like(first - 0x100)            # startup code before it, no public name
+    assert t.code_like(first + 0x200)
+    assert not t.code_like(first - 0x2000)
+    assert not t.code_like((0x24D + 0x1000) * 16 + 0x94 + 0xD287)    # far past the last symbol
