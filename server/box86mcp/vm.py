@@ -369,6 +369,7 @@ class VM:
         self.symbols = None            # a symbols.SymbolTable from load_symbols, for this run
         self.bp_opts: dict = {}        # breakpoint key -> condition, hits, log options and its hit count
         self.bp_log: list[str] = []    # lines from logging breakpoints, not yet reported
+        self.bp_disabled: set[tuple[int, str, int]] = set()   # kept with their options, not in the stub
 
     def start(self, held: bool = True, window: bool | None = None, extra_args: list[str] | None = None,
               com1_log: bool = False, debugger: bool = False, serial_ports: list[int] | None = None) -> dict:

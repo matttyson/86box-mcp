@@ -119,7 +119,10 @@ measure the host renderer.
   numbers), `step_over` (a call or INT as one step), `finish` (run to the caller). `backtrace` gives the
   exact call stack with lines; `disassemble(addr)` shows code with names (addr as for breakpoints).
   `breakpoint_set` takes `condition="ax == 2"`, `hits=N` and `log="si, word('ds:036e')"` (log only,
-  no stop: a cheap trace); `until(addr)` runs to a place once. A stop reports the function, the
+  no stop: a cheap trace); `until(addr)` runs to a place once. `watch(addr, length)` stops when a value
+  changes; `breakpoint_list`, `breakpoint_enable(enabled=False)`. `break_at_program_start` also takes 32-bit
+  Open Watcom maps (DOS/32A, PMODE/W): it finds the LE objects in memory and stops at `main`. An unbound
+  program runs as `DOS32A PROG` with `program="DOS32A"`. Not with EMM386 paging. A stop reports the function, the
   instructions around EIP (with Capstone installed; a watchpoint marks the one that made the
   access), registers, the top of the stack and the likely callers (return addresses found on the
   stack, so some can be stale).

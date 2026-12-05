@@ -22,6 +22,7 @@ from . import keys as K
 from . import x86
 from . import disasm
 from . import expr
+from . import le
 from . import symbols as S
 from .gdbrsp import BREAK_KINDS, Gdb, describe_stop
 from . import serialpeers
@@ -2540,7 +2541,8 @@ def load_symbols(path: str, load_segment: int | str | None = None, bases: dict[s
 
 @tool()
 def break_at_program_start(map_path: str, command: str | None = None, timeout_ms: int = 30000,
-                           program: str | None = None) -> str:
+                           program: str | None = None, exe_path: str | None = None,
+                           stop_at: str = "main") -> str:
     """Catch a 16-bit DOS program as it starts, load its map, and stop before its own code runs:
     for programs too quick to catch with load_symbols while they run.
 
@@ -2551,11 +2553,26 @@ def break_at_program_start(map_path: str, command: str | None = None, timeout_ms
     the CPU stops just after that call returns, its load segment is read from DOS's memory blocks,
     and the map is loaded there (as load_symbols would). Then set breakpoints ("main",
     "FILE.C:12") and run_until_break. Open Watcom and Borland 16-bit maps; DOS 4 or later.
+
+    32-bit programs (an Open Watcom 32-bit map: DOS/32A, PMODE/W, or another extender loading an
+    LE executable): caught the same way, as the extender's stub starts; then at each DOS call the
+    extender makes while it loads the program, memory is searched for each object of the LE file
+    (exe_path, by default next to the map), allowing for the bytes fixups change. Once every
+    object is found, the map is placed there and the CPU runs to stop_at (a symbol or source line;
+    default main), so it stops before the program's own code (stop_at="" stops as soon as the
+    objects are placed). Needs memory without paging remapping it (no EMM386/VCPI paging).
     """
     v, g = _debugger()
     m = S.load(map_path)
-    if m.kind not in S.SEG16:
-        raise ValueError(f"a {m.kind} map: break_at_program_start handles 16-bit DOS programs (seg:off maps)")
+    if m.kind not in S.SEG16 and m.kind != "watcom32":
+        raise ValueError(f"a {m.kind} map: break_at_program_start handles Open Watcom and Borland DOS maps")
+    lefile = None
+    if m.kind == "watcom32":
+        exe = Path(exe_path).expanduser() if exe_path else next(
+            (q for q in (Path(map_path).with_suffix(x) for x in (".EXE", ".exe", ".Exe")) if q.exists()), None)
+        if exe is None:
+            raise ValueError("a 32-bit program: give exe_path, the LE executable (not found next to the map)")
+        lefile = le.read(exe)
     name = (program or Path(map_path).stem).upper()
     if v.gdb_stopped:
         _resume(v, g)
@@ -2613,6 +2630,8 @@ def break_at_program_start(map_path: str, command: str | None = None, timeout_ms
         for k in temp:
             g.clear_break(*k)
             v.breaks.discard(k)
+    if lefile is not None:
+        return _place_le(v, g, m, Path(map_path).name, lefile, name, int21, deadline, stop_at)
     ah = (regs["eax"] >> 8) & 0xFF
     ret = cs * 16 + ip                     # run to the instruction after its INT 21h
     if (ret, "exec", 1) not in v.breaks:
@@ -2634,6 +2653,103 @@ def break_at_program_start(map_path: str, command: str | None = None, timeout_ms
             (f" (from {m.debug_source})" if m.debug_source and t.lines else "") +
             f". Stopped after its first DOS call (INT 21h AH={ah:02x}h), before main.")
     return head + "\n" + _stop_report(v, f"its first DOS call returned")
+
+
+def _place_le(v: VM, g: Gdb, m, source: str, lefile, name: str, int21: int, deadline: int,
+              stop_at: str) -> str:
+    """After a 32-bit program's stub has started: watch the extender's DOS calls until every object
+    of the LE file is in memory, place the map there, and run to stop_at."""
+    want = [o for o in lefile.objects if any(o.data)]
+    entry = next((o for o in want if o.number == lefile.entry_object), want[0])
+    bases: dict[int, int] = {}
+    size = v.mem_bytes()
+    key = (int21, "exec", 1)
+    added = key not in v.breaks
+    if added:
+        g.set_break(*key)
+        v.breaks.add(key)
+    calls = 0
+    try:
+        while True:
+            # only the entry object while it loads: other objects can pass through file buffers
+            # that match them as well as the real copy does; they're found once main is reached
+            hits = le.locate(entry, _read_range(0, size))
+            if hits:
+                bases[entry.number] = hits[0][0]
+                break
+            left = deadline - v.auto.status()["ms"]
+            if left <= 0:
+                found = ", ".join(f"object {n} at {b:#x}" for n, b in sorted(bases.items())) or "none"
+                return (f"{name}: not every object found in memory within the time ({calls} DOS calls; "
+                        f"found: {found}). Is the program loaded with paging (EMM386), or compressed?")
+            _resume(v, g)
+            with v.expecting_stop():
+                r = v.auto.step(left)
+            if r.get("stopped") != "debugger":
+                continue
+            g.recv(timeout=10)
+            v.gdb_stopped = True
+            if (g.regs()["eip"] & 0xFFFFF) != int21 and _frame_state(v)[2] != int21:
+                return _stop_report(v, "another breakpoint, before the program's objects were found")
+            calls += 1
+    finally:
+        if added:
+            g.clear_break(*key)
+            v.breaks.discard(key)
+    scores: dict[int, float] = {}
+
+    def place_rest() -> None:
+        """The other objects, nearest the entry object (extenders allocate them together; a file
+        buffer holding a copy is elsewhere, often in conventional memory)."""
+        ram = _read_range(0, size)
+        for o in want:
+            if o.number not in bases:
+                # data objects can be full of pointers, each changed by a fixup: a lower threshold,
+                # still behind an exact signature match, and the copy nearest the entry object
+                hits = le.locate(o, ram, threshold=0.5)
+                if hits:
+                    best = min(hits, key=lambda h: abs(h[0] - bases[entry.number]))
+                    bases[o.number] = best[0]
+                    scores[o.number] = best[1]
+        v.symbols = S.place(m, source, bases=bases)
+
+    t = S.place(m, source, bases=bases)
+    v.symbols = t
+    head = (f"{name} loaded: " + ", ".join(f"object {n} at {b:#x}" for n, b in sorted(bases.items())) +
+            f" (found by content, after {calls} DOS calls of the extender); {len(t)} symbols from {source}" +
+            (f", {len(t.lines)} line numbers" if t.lines else "") + ".")
+    if not stop_at:
+        return head + (" Stopped while the extender loads it (only the entry object is placed yet;"
+                       " load_symbols with bases places the rest).\n") + _stop_report(v)
+    target = None
+    for cand in ([stop_at, stop_at + "_", "_" + stop_at] if stop_at == "main" else [stop_at]):
+        try:
+            target = _resolve(v, cand)[0]
+            break
+        except ValueError:
+            continue
+    if target is None:
+        return head + f" No {stop_at!r} to run to; stopped while the extender loads it.\n" + _stop_report(v)
+    why = _run_to(v, g, {target}, lambda e, sp: True, max(1000, deadline - v.auto.status()["ms"]))
+    place_rest()
+    t = v.symbols
+    head = (f"{name} loaded: " + ", ".join(f"object {n} at {b:#x}" for n, b in sorted(bases.items())) +
+            f" (found by content; the entry object after {calls} DOS calls of the extender, the rest at "
+            f"{stop_at}); {len(t)} symbols from {source}" + (f", {len(t.lines)} line numbers" if t.lines else "") + ".")
+    if scores:
+        head += " Match: " + ", ".join(f"object {n} {sc:.0%}" for n, sc in sorted(scores.items())) + \
+            " of sampled bytes (fixups change the rest)."
+    if calls == 0:
+        head += (" The entry object was in memory before the extender read the file: perhaps left over"
+                 " from an earlier run; if the program loads elsewhere this time, the placement is wrong.")
+    missing = [o.number for o in want if o.number not in bases]
+    if missing:
+        head += f" Objects {missing} not found, so their symbols aren't placed."
+    if why is None:
+        return head + f" Didn't reach {stop_at} in time.\n" + _stop_report(v)
+    if why != "target":
+        return head + f" Stopped before {stop_at}: {why}.\n" + _stop_report(v, why)
+    return head + f" Stopped at {stop_at}.\n" + _stop_report(v, f"reached {stop_at}")
 
 
 @tool()
@@ -2922,8 +3038,10 @@ def breakpoint_set(addr: int | str, kind: str = "exec", length: int = 1, clear: 
         raise ValueError("kind must be exec, write, read or access")
     key = (addr, kind, length)
     if clear:
-        g.clear_break(addr, kind, length)
+        if key in v.breaks:
+            g.clear_break(addr, kind, length)
         v.breaks.discard(key)
+        v.bp_disabled.discard(key)
         v.bp_opts.pop(key, None)
         return f"cleared {kind} breakpoint at {addr:#x}"
     opts = {"count": 0}
@@ -2938,6 +3056,7 @@ def breakpoint_set(addr: int | str, kind: str = "exec", length: int = 1, clear: 
         opts["log"] = _log_exprs(log)
     g.set_break(addr, kind, length)
     v.breaks.add(key)
+    v.bp_disabled.discard(key)
     if len(opts) > 1:
         v.bp_opts[key] = opts
     else:
@@ -2947,6 +3066,88 @@ def breakpoint_set(addr: int | str, kind: str = "exec", length: int = 1, clear: 
     extra += ["log only, doesn't stop"] if log is not None else []
     return f"{kind} breakpoint at {addr:#x}" + (f" ({length} bytes)" if kind != "exec" else "") + \
         (f" [{note}]" if note else "") + (f" ({'; '.join(extra)})" if extra else "") + f"; {len(v.breaks)} set"
+
+
+@tool()
+def watch(addr: int | str, length: int = 2, equals: int | None = None, condition: str | None = None,
+          log: str | None = None) -> str:
+    """Stop when the value at addr changes: a write watchpoint that lets writes of the same value
+    pass. addr as for breakpoint_set ("TProgram::deskTop", "ds:036e", a linear number); length 1,
+    2 or 4 bytes (a map gives no sizes, so say it). equals: stop only when it changes to this value.
+    condition and log as for breakpoint_set, with old and new as names too (log= records each
+    change without stopping). The report says old -> new. Clear it with
+    breakpoint_set(addr, "write", length, clear=True). Needs vm_start(debugger=True)."""
+    if length not in (1, 2, 4):
+        raise ValueError("length must be 1, 2 or 4")
+    v, g = _debugger()
+    lin, note = _resolve(v, addr)
+    r = v.auto.regs()
+    old = int.from_bytes(_read_lin(v, r, lin, length), "little")
+    if condition:
+        expr.check(condition)
+    out = breakpoint_set(lin, "write", length, condition=condition, log=log)
+    key = (lin, "write", length)
+    o = v.bp_opts.setdefault(key, {"count": 0})
+    o["watch"] = {"old": old, "equals": equals, "label": str(addr) if not isinstance(addr, int) else f"{lin:#x}"}
+    return (f"watching {length} bytes at {lin:#x}" + (f" [{note}]" if note else "") + f", now {old:#x}" +
+            (f"; stops when it becomes {equals:#x}" if equals is not None else "; stops when it changes") +
+            (f"; {out.split('(', 1)[1].split(')')[0]}" if "(" in out and (condition or log is not None) else ""))
+
+
+@tool()
+def breakpoint_list() -> str:
+    """The breakpoints and watchpoints set with breakpoint_set and watch: address (with the symbol
+    and source line), kind, condition, hit options, log, hit count so far, and whether disabled."""
+    v, _ = _debugger()
+    keys = sorted(v.breaks | v.bp_disabled)
+    if not keys:
+        return "no breakpoints"
+    out = []
+    for k in keys:
+        a, kind, n = k
+        o = v.bp_opts.get(k, {})
+        where = _sym_name(v, a) or ""
+        bits = [kind if kind == "exec" else f"{kind} {n} bytes"]
+        if "watch" in o:
+            bits.append("watch (value changes)" + (f" to {o['watch']['equals']:#x}" if o['watch'].get('equals') is not None else ""))
+        if "condition" in o:
+            bits.append(f"if {o['condition']}")
+        if "hits" in o:
+            bits.append(f"from hit {o['hits']}")
+        if "log" in o:
+            bits.append("log " + (", ".join(o["log"]) or "(place)"))
+        if o:
+            bits.append(f"{o['count']} hits")
+        if k in v.bp_disabled:
+            bits.append("DISABLED")
+        out.append(f"{a:#010x} {where}".rstrip() + "  " + "; ".join(bits))
+    return "\n".join(out)
+
+
+@tool()
+def breakpoint_enable(addr: int | str, kind: str = "exec", length: int = 1, enabled: bool = True) -> str:
+    """Turn a breakpoint or watchpoint off (enabled=False) or back on, keeping its condition, hit
+    options, log and count. addr as breakpoint_set took it; kind and length the same too."""
+    v, g = _debugger()
+    lin, _ = _resolve(v, addr)
+    key = (lin, kind, length)
+    if enabled:
+        if key in v.breaks:
+            return f"{kind} breakpoint at {lin:#x} is already on"
+        if key not in v.bp_disabled:
+            raise ValueError(f"no disabled {kind} breakpoint at {lin:#x} (length {length}); see breakpoint_list")
+        if "watch" in v.bp_opts.get(key, {}):     # its value may have changed while it was off
+            v.bp_opts[key]["watch"]["old"] = int.from_bytes(_read_lin(v, v.auto.regs(), lin, length), "little")
+        g.set_break(*key)
+        v.bp_disabled.discard(key)
+        v.breaks.add(key)
+        return f"enabled {kind} breakpoint at {lin:#x}"
+    if key not in v.breaks:
+        raise ValueError(f"no {kind} breakpoint at {lin:#x} (length {length}); see breakpoint_list")
+    g.clear_break(*key)
+    v.breaks.discard(key)
+    v.bp_disabled.add(key)
+    return f"disabled {kind} breakpoint at {lin:#x} (kept with its options)"
 
 
 def _log_exprs(log: str) -> list[str]:
@@ -3001,6 +3202,15 @@ def _wanted_stop(v: VM, why: str) -> bool:
         if names is None:
             names, funcs = expr.register_names(r), _bp_funcs(v, r)
         names["hits"] = o["count"] + 1
+        w = o.get("watch")
+        if w is not None:
+            new = int.from_bytes(_read_lin(v, r, k[0], k[2]), "little")
+            if new == w["old"]:
+                continue                    # written, but with the same value
+            old, w["old"] = w["old"], new
+            names["old"], names["new"] = old, new
+            if w.get("equals") is not None and new != w["equals"]:
+                continue
         if "condition" in o:
             try:
                 ok = expr.evaluate(o["condition"], names, funcs)
@@ -3012,8 +3222,10 @@ def _wanted_stop(v: VM, why: str) -> bool:
         o["count"] += 1
         if o["count"] < o.get("hits", 1):
             continue
+        if w is not None and "log" not in o:
+            v.bp_log.append(f"watch {w['label']}: {names['old']:#x} -> {names['new']:#x}")
         if "log" in o:
-            vals = []
+            vals = [f"{w['label']}: {names['old']:#x} -> {names['new']:#x}"] if w is not None else []
             for e in o["log"]:
                 try:
                     val = expr.evaluate(e, names, funcs)
@@ -3037,11 +3249,22 @@ def _take_log(v: VM, limit: int = 100) -> str:
     return f"\nlog ({len(lines)} line{'s' if len(lines) != 1 else ''}):\n  " + "\n  ".join(shown)
 
 
-def _resume(v: VM, g: Gdb) -> None:
+def _resume(v: VM, g: Gdb, check: bool = False) -> bool:
+    """Let the CPU go on from a stop. With check, True if the step off the current instruction
+    lands on another exec breakpoint (the CPU is left stopped there: continuing from it would
+    pass it without a stop)."""
     if v.gdb_stopped:
         _single_step(v, g)      # over a breakpoint at the current instruction
+        if check and any(k[1] == "exec" and k[0] == _frame_state(v)[2] for k in v.breaks):
+            return True
         g.cont()
         v.gdb_stopped = False
+    return False
+
+
+def _cont(v: VM, g: Gdb) -> None:
+    g.cont()
+    v.gdb_stopped = False
 
 
 def _frame_state(v: VM) -> tuple[dict, int, int, int]:
@@ -3071,13 +3294,15 @@ def _run_to(v: VM, g: Gdb, targets: set[int], accept, timeout_ms: int) -> str | 
             if left <= 0:
                 _stop_cpu(v, g)
                 return None
-            _resume(v, g)
-            with v.expecting_stop():
-                r = v.auto.step(left)
-            if r.get("stopped") != "debugger":
-                continue
-            why = describe_stop(g.recv(timeout=10))
-            v.gdb_stopped = True
+            if _resume(v, g, check=True):
+                why = "breakpoint"          # the step off the last stop landed on one
+            else:
+                with v.expecting_stop():
+                    r = v.auto.step(left)
+                if r.get("stopped") != "debugger":
+                    continue
+                why = describe_stop(g.recv(timeout=10))
+                v.gdb_stopped = True
             _, _, eip, stack = _frame_state(v)
             if eip in targets and accept(eip, stack):
                 return "target"
@@ -3364,7 +3589,10 @@ def run_until_break(timeout_ms: int = 10000) -> str:
         left = start + timeout_ms - v.auto.status()["ms"]
         if left <= 0:
             return f"no break in {timeout_ms} ms{_take_log(v)}"
-        _resume(v, g)
+        if _resume(v, g, check=True):
+            if _wanted_stop(v, "breakpoint"):
+                return f"{_stop_report(v, 'breakpoint')}\nemulated t={v.auto.status()['ms']}ms{_take_log(v)}"
+            _cont(v, g)
         with v.expecting_stop():
             r = v.auto.step(left)
         if r.get("stopped") != "debugger":
