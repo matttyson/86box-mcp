@@ -28,7 +28,16 @@ KEYS: dict[str, int] = {
     "home": 0x147, "up": 0x148, "pageup": 0x149, "left": 0x14B, "right": 0x14D,
     "end": 0x14F, "down": 0x150, "pagedown": 0x151, "insert": 0x152,
     "delete": 0x153,
+    # Break is E0 46: a real keyboard sends it only with Ctrl held, so press "ctrl+break"
+    # (BIOS INT 1Bh, DOS Ctrl-Break). Alone, a BIOS ignores it.
+    "break": 0x146,
 }
+
+# Pause is not one key code: it is E1 1D 45 on press and E1 9D C5 on release (nothing repeats).
+# 86Box spells E1 1D as code 0x100, so Pause = 0x100 and 0x45 (Num Lock's code) together, with
+# 0x100 released first; that is how 86Box's own UI sends it. With Ctrl held, a keyboard sends
+# Break instead, so "ctrl+pause" means "ctrl+break".
+_PAUSE = (0x100, 0x45)
 
 ALIASES = {
     "escape": "esc", "return": "enter", "control": "ctrl", "bksp": "backspace",
@@ -70,5 +79,24 @@ def char_keys(ch: str) -> tuple[int, bool]:
 
 
 def parse_combo(combo: str) -> list[int]:
-    """'ctrl+alt+delete' -> scancodes in press order."""
-    return [scancode(part) for part in combo.split("+") if part]
+    """'ctrl+alt+delete' -> scancodes in press order. "pause" is two codes (see _PAUSE)."""
+    parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+    ctrl = any(ALIASES.get(p, p) in ("ctrl", "lctrl", "rctrl") for p in parts)
+    codes: list[int] = []
+    for part in parts:
+        if part == "pause":
+            codes += [KEYS["break"]] if ctrl else list(_PAUSE)
+        else:
+            codes.append(scancode(part))
+    return codes
+
+
+def release_order(codes: list[int]) -> list[int]:
+    """The order to let go of a combo's keys: the reverse of pressing them, except that Pause's
+    0x100 goes up before its 0x45, so the keyboard sends E1 9D C5 as a real one does."""
+    out = list(reversed(codes))
+    if _PAUSE[0] in out and _PAUSE[1] in out:
+        i, j = out.index(_PAUSE[1]), out.index(_PAUSE[0])
+        if i < j:
+            out.insert(i, out.pop(j))
+    return out

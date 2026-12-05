@@ -48,8 +48,10 @@ the cases above, and say why.
   screen reacts; `wait_for_screen("settle")` until it stops changing. `ignore_rows` for clocks (Turbo
   Vision's status line), `chars_only` for a text-mode mouse pointer, `region` for one window.
 - **Graphics:** `screenshot`. Compare frames rather than guessing from one.
-- **Keyboard:** `type_text("dir\n")`, `press_keys(["ctrl", "alt", "del"])`, or `act(hold_keys, ms)`
-  to hold keys for an exact time and get the frame at the end: one turn of a real-time game.
+- **Keyboard:** `type_text("dir\n")`, `press_keys(["ctrl+alt+delete"])` (a combo is one string; a list
+  presses its items one after another), or `act(hold_keys, ms)` to hold keys for an exact time and get the
+  frame at the end: one turn of a real-time game. `"pause"` and `"ctrl+break"` send the real sequences
+  (BIOS pause; INT 1Bh Ctrl-Break, though a program that hooks INT 1Bh itself may ignore it).
 - **Mouse:** relative (`mouse(dx, dy)`); `mouse(left=True, release=False)` keeps the button down
   (a dropdown that picks on release), and the next `mouse` call lets go. `mouse_to(x, y)` closes the
   loop by finding the pointer on screen, or in memory if the program publishes it; `mouse_drag` for

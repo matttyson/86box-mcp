@@ -1152,14 +1152,15 @@ def press_keys(keys: list[str], hold_ms: int = 60, gap_ms: int = 60) -> str:
     """Press keys or combos in sequence, e.g. ["enter"], ["ctrl+c"], ["up","up","space"], ["alt+f","x"].
 
     Names: letters, digits, f1-f12, esc, enter, space, tab, backspace, up/down/left/right, home/end,
-    pageup/pagedown, insert/delete, ctrl/alt/shift (and l/r variants), kp0-kp9, or hex scancodes like 0x1c.
+    pageup/pagedown, insert/delete, ctrl/alt/shift (and l/r variants), kp0-kp9, pause, "ctrl+break"
+    (Ctrl-Break), or hex scancodes like 0x1c (0x100 + code for E0-prefixed keys: 0x148 = Up).
     """
     v = vm()
     for combo in keys:
         codes = K.parse_combo(combo)
         v.auto.keys(True, codes)
         _advance(hold_ms)
-        v.auto.keys(False, list(reversed(codes)))
+        v.auto.keys(False, K.release_order(codes))
         _advance(gap_ms)
     return f"pressed {len(keys)} key(s); {_time_note(v.auto.status())}"
 
@@ -1244,7 +1245,7 @@ def together(actions: list[dict], hold_ms: int = 60, gap_ms: int = 60) -> str:
             raise AutomationError(f"MOUSEBOX didn't take the move in {', '.join(waits)} within 600 ms")
         for name, auto, (kind, arg) in now:            # release
             if kind == "keys":
-                auto.keys(False, list(reversed(arg)))
+                auto.keys(False, K.release_order(arg))
             elif kind == "tablet":
                 auto.call(f"tablet {arg[0]} {arg[1]} 0")
                 auto.call("tablet out")
@@ -1604,7 +1605,7 @@ def act(hold_keys: list[str] | None = None, ms: int = 150, mouse_dx: int = 0, mo
     if mouse_dx or mouse_dy or mouse_buttons:
         v.auto.mouse(mouse_dx, mouse_dy, mouse_buttons)
     _advance(ms)
-    v.auto.keys(False, list(reversed(codes)))
+    v.auto.keys(False, K.release_order(codes))
     if mouse_buttons:
         v.auto.mouse(0, 0, 0)
     png, info = _snapshot(max_width)
