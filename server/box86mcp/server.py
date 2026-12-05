@@ -1512,6 +1512,98 @@ def wait_for_text(text: str, timeout_ms: int = 10000) -> str:
     return ("found" if r.get("matched") else "TIMED OUT") + f"; {_time_note(r)}"
 
 
+_TEXT_MODES = (0, 1, 2, 3, 7)
+
+
+def _screen_key(v: VM, region: list[int] | None, ignore_rows: list[int] | None, chars_only: bool):
+    """What wait_for_screen compares: the text cells (and colours) in text modes, else the pixels
+    of the frame, cut to region and without ignore_rows. Returns (key, text screen or None)."""
+    t = v.auto.text()
+    if t.mode in _TEXT_MODES or t.mode > 0x13 and t.cols and t.lines and any(l.strip() for l in t.lines):
+        top, left, bottom, right = region or (0, 0, t.rows - 1, t.cols - 1)
+        skip = set(ignore_rows or ())
+        rows = []
+        for y in range(top, min(bottom, t.rows - 1) + 1):
+            if y in skip:
+                continue
+            rows.append(t.lines[y][left:right + 1])
+            if not chars_only:
+                rows.append(t.attrs[y][left:right + 1].hex())
+        return "\n".join(rows), t
+    img = _frame()
+    if region:
+        top, left, bottom, right = region
+        img = img.crop((left, top, right + 1, bottom + 1))
+    if ignore_rows:
+        from PIL import ImageDraw
+        d = ImageDraw.Draw(img)
+        for y in ignore_rows:
+            d.line([(0, y), (img.width, y)], fill=(0, 0, 0))
+    import hashlib
+    return hashlib.sha1(img.tobytes() + bytes(str(img.size), "ascii")).hexdigest(), None
+
+
+@tool()
+def wait_for_screen(until: str = "settle", settle_ms: int = 300, timeout_ms: int = 10000,
+                    poll_ms: int | None = None, region: list[int] | None = None,
+                    ignore_rows: list[int] | None = None, chars_only: bool = False,
+                    keys: list[str] | None = None) -> list | str:
+    """Run until the screen changes, or until it stops changing: instead of guessing how long to
+    step after a key or click.
+
+    until: "change" (run until the screen differs from now: the program reacted) or "settle"
+    (run until it has stayed the same for settle_ms: a redraw, menu or dialog has finished).
+    Text modes compare the characters and their colours (chars_only=True: characters only, e.g.
+    to ignore a text-mode mouse pointer, which is drawn by changing colours); graphics modes
+    compare frames. region [top, left, bottom, right] (inclusive; character cells in text modes,
+    pixels in graphics modes) watches only that part; ignore_rows leaves out rows that change by
+    themselves (a clock, a heap counter: Turbo Vision's status line). Polls every poll_ms of
+    emulated time (default 20 in text modes, 50 in graphics). Returns the screen text (text
+    modes) or the frame, with the emulated time it took, or says it timed out. Held VMs only
+    advance in the polls, so the result is the same each run.
+
+    keys: press these first (as press_keys takes them), comparing against the screen from before
+    them. Use it with "change": pressing keys separately already runs time, so a quick program has
+    redrawn before wait_for_screen looks, and "change" then waits for a second change.
+    """
+    if until not in ("change", "settle"):
+        raise ValueError('until must be "change" or "settle"')
+    v = vm()
+    key, t = _screen_key(v, region, ignore_rows, chars_only)
+    poll = poll_ms or (20 if t is not None else 50)
+    start = v.auto.status()["ms"]
+    if keys:
+        press_keys(keys)
+        k2, t = _screen_key(v, region, ignore_rows, chars_only)
+        if until == "change" and k2 != key:
+            return _screen_result(v, f"changed after {v.auto.status()['ms'] - start} ms (while the keys were pressed)", t)
+    last_change = start
+    changed = False
+    while True:
+        now = v.auto.status()["ms"]
+        if now - start >= timeout_ms:
+            what = "no change" if until == "change" else f"didn't settle for {settle_ms} ms"
+            return _screen_result(v, f"TIMED OUT after {timeout_ms} ms: {what}", t)
+        _advance(min(poll, timeout_ms - (now - start)))
+        k2, t = _screen_key(v, region, ignore_rows, chars_only)
+        now = v.auto.status()["ms"]
+        if k2 != key:
+            key, last_change, changed = k2, now, True
+            if until == "change":
+                return _screen_result(v, f"changed after {now - start} ms", t)
+        elif until == "settle" and now - last_change >= settle_ms:
+            how = f"settled: last change {last_change - start} ms in" if changed else "settled: no change at all"
+            return _screen_result(v, f"{how}, steady for {now - last_change} ms", t)
+
+
+def _screen_result(v: VM, head: str, t):
+    note = _time_note(v.auto.status())
+    if t is not None:
+        return f"{head}; {note}\n{t.render()}"
+    png, info = _snapshot(640)
+    return [Image(data=png, format="png"), f"{head}; {note}"]
+
+
 _PROMPT = re.compile(r"^[A-Z]:\\[^>]*>$")
 
 

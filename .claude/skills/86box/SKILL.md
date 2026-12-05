@@ -44,6 +44,9 @@ the cases above, and say why.
 ## Seeing and typing
 
 - **Text modes:** `screen_text` (exact, cheap), `wait_for_text(text, timeout_ms)`.
+- **Waiting for a reaction:** `wait_for_screen("change", keys=[...])` presses keys and runs until the
+  screen reacts; `wait_for_screen("settle")` until it stops changing. `ignore_rows` for clocks (Turbo
+  Vision's status line), `chars_only` for a text-mode mouse pointer, `region` for one window.
 - **Graphics:** `screenshot`. Compare frames rather than guessing from one.
 - **Keyboard:** `type_text("dir\n")`, `press_keys(["ctrl", "alt", "del"])`, or `act(hold_keys, ms)`
   to hold keys for an exact time and get the frame at the end: one turn of a real-time game.
