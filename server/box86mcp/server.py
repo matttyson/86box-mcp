@@ -20,10 +20,12 @@ from PIL import Image as PILImage
 from . import disk
 from . import keys as K
 from . import x86
+from . import disasm
+from . import symbols as S
 from .gdbrsp import BREAK_KINDS, Gdb, describe_stop
 from . import serialpeers
 from .protocol import AutomationError
-from .vm import VM, machine_of, prime_nvr, write_config
+from .vm import VM, DebuggerStopped, machine_of, prime_nvr, write_config
 
 mcp = MCPServer(
     "86box",
@@ -112,6 +114,12 @@ def tool():
                     return fn(*args, **kwargs)
                 except ToolError:
                     raise
+                except DebuggerStopped as e:   # say where it stopped, in full, while the CPU is there
+                    try:        # (the vm parameter hides vm() here; _vm is the selected VM)
+                        report = _stop_report(_vm, e.why, heading=False)
+                    except Exception as e2:
+                        report = f"(no stop report: {type(e2).__name__}: {e2})"
+                    raise ToolError(f"{e}\n{report}") from e
                 except (AutomationError, ValueError, FileNotFoundError) as e:
                     raise ToolError(str(e)) from e
                 except Exception as e:      # still worth seeing: say what kind of failure it was
@@ -1979,9 +1987,14 @@ def _mem_args(addr: int, length: int, view: str, width: int) -> None:
 
 
 @tool()
-def read_memory(addr: int, length: int = 256, linear: bool = False, view: str = "bus", width: int = 1) -> str:
+def read_memory(addr: int | str, length: int = 256, linear: bool = False, view: str = "bus",
+                width: int = 1) -> str:
     """Hex dump of memory anywhere in the 4 GB address space: RAM, ROM, video memory, a device's
     memory-mapped registers (real-mode seg:off -> seg*16+off). Up to 65536 bytes.
+
+    addr is a number, or a string: "seg:off" in hex ("4118:3aa8", "ds:0bf2"; a selector in
+    protected mode), or with load_symbols a symbol plus an optional offset ("TProgram::deskTop+4").
+    A string address is linear, so with paging on it is read through the page tables.
 
     view picks whose view of memory: "bus" (the default) is what DMA and bus masters see, the
     physical memory map; "cpu" is the processor's as it is now (in SMM, that includes SMRAM);
@@ -1993,8 +2006,12 @@ def read_memory(addr: int, length: int = 256, linear: bool = False, view: str = 
     clears on read), as the guest's own reads would."""
     if linear:
         view = "linear"
-    _mem_args(addr, length, view, width)
     v = vm()
+    named = isinstance(addr, str)
+    addr, note = _resolve(v, addr)
+    if named and view == "bus" and v.auto.regs().get("cr0", 0) & x86.CR0_PG:
+        view = "linear"
+    _mem_args(addr, length, view, width)
     if view == "bus" and width == 1:
         data = v.auto.memr(addr, length)
     elif view == "linear" and width == 1 and not _bus_access(v):
@@ -2014,28 +2031,35 @@ def read_memory(addr: int, length: int = 256, linear: bool = False, view: str = 
         else:
             vals = " ".join(chunk[i:i + width][::-1].hex() for i in range(0, len(chunk), width))
         lines.append(f"{addr + off:08x}  {vals:<47}  {asc}")
+    if named:
+        lines.insert(0, note)
     return "\n".join(lines)
 
 
 @tool()
-def write_memory(addr: int, hex_bytes: str | None = None, value: int | None = None, view: str = "bus",
+def write_memory(addr: int | str, hex_bytes: str | None = None, value: int | None = None, view: str = "bus",
                  width: int = 1) -> str:
     """Write bytes (hex string, e.g. "90 90 cc") anywhere in the 4 GB address space: RAM, video
     memory, a device's memory-mapped registers. Or value: one number, written as a single access
     of width bytes, little-endian. view and width are as for read_memory: width is the size of each
     access ("linear" writes through the page tables, read-only pages included). The device acts on
-    the write at once, as if the guest had made it."""
+    the write at once, as if the guest had made it. addr can be a string, as for read_memory."""
     if (hex_bytes is None) == (value is None):
         raise ValueError("give hex_bytes or value")
     data = bytes.fromhex(hex_bytes) if hex_bytes is not None else value.to_bytes(width, "little", signed=value < 0)
-    _mem_args(addr, len(data), view, width)
     v = vm()
+    named = isinstance(addr, str)
+    addr, note = _resolve(v, addr)
+    if named and view == "bus" and v.auto.regs().get("cr0", 0) & x86.CR0_PG:
+        view = "linear"
+    _mem_args(addr, len(data), view, width)
     if view == "bus" and width == 1:
         v.auto.memw(addr, data)
     else:
         _need_bus_access(v, f'view="{view}", width={width}')
         v.auto.memw(addr, data, view=view, width=width)
-    return f"wrote {len(data)} bytes at {addr:#x}" + (f" ({view})" if view != "bus" else "")
+    return f"wrote {len(data)} bytes at {addr:#x}" + (f" ({view})" if view != "bus" else "") + \
+        (f" [{note}]" if named else "")
 
 
 @tool()
@@ -2265,14 +2289,22 @@ def _segment_base(v: VM, r: dict, selector: int | str) -> tuple[int, int | None,
 
 
 @tool()
-def translate_address(address: int, selector: int | str | None = None) -> str:
+def translate_address(address: int | str, selector: int | str | None = None) -> str:
     """Translate an address as the CPU would: selector:offset -> linear -> physical. With selector
     (a number, looked up in the GDT or LDT, or a segment register name such as "ds", using its
     cached base), address is the offset; without, address is already linear. The page walk shows
-    each page directory and table entry. In real and V86 mode a selector is a paragraph number."""
+    each page directory and table entry. In real and V86 mode a selector is a paragraph number.
+    address can also be a string, as for read_memory ("ds:0bf2", a symbol): then it is resolved to a
+    linear address and selector must be left out."""
     v = vm()
     r = _pm_regs(v)
     lines = [f"CPU {x86.mode(r)}"]
+    if isinstance(address, str):
+        if selector is not None:
+            raise ValueError("give a selector with a numeric offset, or a string address alone")
+        address, note = _resolve(v, address)
+        if note:
+            lines.append(note)
     linear = address
     if selector is not None:
         base, limit, desc = _segment_base(v, r, selector)
@@ -2281,6 +2313,188 @@ def translate_address(address: int, selector: int | str | None = None) -> str:
             lines.append(f"offset {address:#x} is past the limit {limit:#x}: the CPU would fault")
         linear = (base + address) & 0xFFFFFFFF
     lines.append(str(x86.walk(_phys_reader(v), r["cr0"], r.get("cr3", 0), r.get("cr4", 0), linear)))
+    return "\n".join(lines)
+
+
+# Addresses as numbers, seg:off or symbols; symbols from a linker map ------------------------------
+
+_NUM_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9a-f]+h|\d+)$", re.I)
+_SEGOFF_RE = re.compile(r"^(0x[0-9a-f]{1,4}|[0-9a-f]{1,4}h?|[cdefgs]s)\s*:\s*(0x[0-9a-f]{1,8}|[0-9a-f]{1,8}h?)$", re.I)
+_SYMOFF_RE = re.compile(r"^(.*?\S)\s*([+-])\s*(0x[0-9a-f]+|[0-9a-f]+h|\d+)$", re.I)
+
+
+def _parse_num(s: str) -> int:
+    """0x1f, 1fh (hex) or 31 (decimal)."""
+    s = s.strip().lower()
+    return int(s[:-1], 16) if s.endswith("h") else int(s, 0)
+
+
+def _parse_hex(s: str) -> int:
+    """seg:off parts are hex, with or without 0x or h."""
+    s = s.strip().lower()
+    return int(s.removeprefix("0x").removesuffix("h"), 16)
+
+
+def _symbols(v: VM):
+    return getattr(v, "symbols", None)
+
+
+def _sym_name(v: VM, linear: int) -> str | None:
+    t = _symbols(v)
+    return t.describe(linear) if t is not None else None
+
+
+def _resolve(v: VM, addr: int | str) -> tuple[int, str | None]:
+    """A linear address from a number, a "seg:off" (hex; seg a paragraph in real mode, a selector in
+    protected mode, or a segment register name, as translate_address takes), or a symbol from
+    load_symbols with an optional +/- offset ("TProgram::deskTop", "TEditor::formatLine+0x79").
+    Returns the address and, for anything but a plain number, a line saying how it was resolved."""
+    if isinstance(addr, int):
+        return addr, None
+    s = addr.strip()
+    if _NUM_RE.match(s):
+        return _parse_num(s), None
+    m = _SEGOFF_RE.match(s)
+    if m:
+        seg = m[1].lower()
+        off = _parse_hex(m[2])
+        r = v.auto.regs()
+        if seg in ("cs", "ds", "es", "ss", "fs", "gs") and seg != "cs" and f"{seg}_base" not in r:
+            r = _pm_regs(v)
+        sel: int | str = seg if seg in ("cs", "ds", "es", "ss", "fs", "gs") else _parse_hex(seg)
+        if isinstance(sel, int) and x86.mode(r) not in ("real", "virtual-8086"):
+            r = _pm_regs(v)
+        base, limit, _ = _segment_base(v, r, sel)
+        lin = (base + off) & 0xFFFFFFFF
+        note = f"{s} = linear {lin:#x}"
+        if limit is not None and off > limit:
+            note += f" (past the segment limit {limit:#x})"
+        sym = _sym_name(v, lin)
+        return lin, note + (f", {sym}" if sym else "")
+    t = _symbols(v)
+    if t is None:
+        raise ValueError(f"{s!r} isn't a number or seg:off, and no symbols are loaded (load_symbols)")
+    try:
+        lin = t.resolve(s)
+    except ValueError:
+        m = _SYMOFF_RE.match(s)
+        if not m:
+            raise
+        d = _parse_num(m[3])
+        lin = (t.resolve(m[1]) + (d if m[2] == "+" else -d)) & 0xFFFFFFFF
+    return lin, f"{s} = linear {lin:#x}"
+
+
+def _resolve_note(v: VM, linear: int, note: str | None) -> str:
+    """The resolution line for a tool's reply, or the symbol a plain address falls in."""
+    if note:
+        return note
+    sym = _sym_name(v, linear)
+    return f"linear {linear:#x} = {sym}" if sym else ""
+
+
+def _anchor_list(anchor: str) -> list[tuple[str, int]]:
+    out = []
+    for part in anchor.split(","):
+        if "=" not in part:
+            raise ValueError('anchor is "symbol=address", several separated by commas')
+        name, a = part.rsplit("=", 1)
+        out.append((name.strip(), _parse_num(a)))
+    return out
+
+
+@tool()
+def load_symbols(path: str, load_segment: int | str | None = None, bases: dict[str, int] | None = None,
+                 anchor: str | None = None, append: bool = False) -> str:
+    """Load a linker map, so addresses can be given and shown as symbols: breakpoint_set,
+    read_memory, write_memory and translate_address take "TProgram::deskTop" or
+    "TEditor::formatLine+0x79" (and "seg:off"); stops, step_instructions and debug_where name the
+    function the CPU is in. The table belongs to this run of the VM; append=True adds to it.
+
+    Maps: Open Watcom wlink (option map), 16-bit and 32-bit; or plain "address name" lines with
+    linear addresses (nm output).
+
+    Where the program sits in memory:
+    - 16-bit DOS (seg:off map): load_segment, the paragraph the image was loaded at (PSP + 10h),
+      as hex. Leave it out (or "auto") while the program is running its own code, e.g. waiting for
+      a key: it is then worked out as SS - DGROUP, as Open Watcom programs run with SS = DGROUP.
+    - 32-bit (object:offset map, DOS/32A, DOS/4GW, PMODE/W): bases {"1": linear address of object
+      1, "2": ...}, or anchor "symbol=linear address" for each object you need (comma-separated),
+      e.g. a function's address found with find_memory on its first bytes, or a stop in known code.
+    - A linear map needs neither."""
+    v = vm()
+    m = S.load(path)
+    name = Path(path).name
+    how = ""
+    seg = None
+    obj_bases: dict[int, int] | None = None
+    if m.kind == "watcom16":
+        if anchor:
+            (aname, alin), *_ = _anchor_list(anchor)
+            probe = S.place(m, name, 0)
+            off = alin - probe.resolve(aname)
+            if off % 16:
+                raise ValueError(f"anchor {aname} at {alin:#x} isn't on a paragraph boundary from the map's address")
+            seg = (off // 16) & 0xFFFF
+            how = f" (from anchor {aname})"
+        elif load_segment is None or str(load_segment).lower() == "auto":
+            if "DGROUP" not in m.groups:
+                raise ValueError("the map has no DGROUP to work out the load segment from: give load_segment")
+            r = v.auto.regs()
+            if x86.mode(r) != "real":
+                raise ValueError(f"the CPU is in {x86.mode(r)} mode, so SS isn't the program's: give load_segment")
+            dg = m.groups["DGROUP"][0]
+            seg = (r["ss"] - dg) & 0xFFFF
+            how = f" (SS {r['ss']:04x} - DGROUP {dg:04x})"
+        else:
+            seg = _parse_hex(load_segment) if isinstance(load_segment, str) else load_segment
+    elif m.kind == "watcom32":
+        obj_bases = {int(k): int(b) for k, b in (bases or {}).items()}
+        for aname, alin in _anchor_list(anchor) if anchor else []:
+            obj_bases.update(S.anchor_bases(m, aname, alin))
+        if not obj_bases:
+            objs = sorted({o for o, _, _ in m.entries})
+            raise ValueError(f"a 32-bit map: give bases for objects {objs} or an anchor (\"symbol=linear\")")
+    t = S.place(m, name, seg, obj_bases)
+    cur = _symbols(v)
+    if append and cur is not None:
+        cur.extend(t)
+        t = cur
+    else:
+        v.symbols = t
+    out = [f"{len(t)} symbols ({m.kind}) from {t.source}: {t.placement}{how}"]
+    try:
+        r = v.auto.regs()
+        lin = (r["cs_base"] + r["eip"]) & 0xFFFFFFFF
+        out.append(f"the CPU is at linear {lin:#x}" + (f", in {t.describe(lin)}" if t.describe(lin) else
+                                                         ", outside these symbols"))
+    except (AutomationError, KeyError):
+        pass
+    return "\n".join(out)
+
+
+@tool()
+def symbol_lookup(query: int | str, limit: int = 20) -> str:
+    """An address (a number, "seg:off", or a symbol+offset) -> the symbol it falls in and how far
+    in; or a name, or part of one -> the matching symbols with their linear addresses. Needs
+    load_symbols."""
+    v = vm()
+    t = _symbols(v)
+    if t is None:
+        raise ValueError("no symbols loaded: call load_symbols first")
+    if isinstance(query, int) or _NUM_RE.match(query.strip()) or _SEGOFF_RE.match(query.strip()):
+        lin, note = _resolve(v, query)
+        hit = t.lookup(lin)
+        if hit is None:
+            return f"linear {lin:#x}: no symbol at or below it within 64 KB"
+        sym, d = hit
+        return f"linear {lin:#x} = {sym.short}" + (f"+{d:#x}" if d else "") + f"\n  {sym.name}"
+    hits = t.find(query.strip())
+    if not hits:
+        return f"no symbol matches {query!r}"
+    lines = [f"{s.linear:#010x}  {s.name}" for s in hits[:limit]]
+    if len(hits) > limit:
+        lines.append(f"... {len(hits) - limit} more")
     return "\n".join(lines)
 
 
@@ -2326,26 +2540,199 @@ def _single_step(v: VM, g: Gdb) -> str:
     return stop
 
 
+def _read_lin(v: VM, r: dict, linear: int, length: int) -> bytes:
+    """Bytes at a linear address: through the page tables when paging is on."""
+    if r.get("cr0", 0) & x86.CR0_PG:
+        return _linear_reader(v, r)(linear, length)
+    return v.auto.memr(linear, length)
+
+
+def _code_bits(v: VM, r: dict) -> int:
+    """16 or 32: the default operand size of the code segment the CPU is running."""
+    if x86.mode(r) in ("real", "virtual-8086"):
+        return 16
+    try:
+        sel = r["cs"]
+        table = "ldt" if sel & 4 else "gdt"
+        d = x86.decode_descriptor(_linear_reader(v, r)(r[f"{table}r_base"] + (sel & ~7), 8))
+        return 32 if "32-bit" in d.flags else 16
+    except (KeyError, ValueError, AutomationError):
+        return 32
+
+
+def _fmt_insn(cs: int, bits: int, i: disasm.Insn, mark: str = "  ") -> str:
+    w = 4 if bits == 16 else 8
+    return f"{mark} {cs:04x}:{i.offset:0{w}x}  {i.raw.hex(' '):<21} {i.text}"
+
+
 def _where(v: VM, g: Gdb) -> str:
     r = v.auto.regs()
     lin = _linear_eip(g)
+    bits = _code_bits(v, r)
     try:
-        code = _linear_reader(v, r)(lin, 8).hex(" ") if "cr3" in r else v.auto.memr(lin, 8).hex(" ")
+        code = _read_lin(v, r, lin, 16 if disasm.available() else 8)
+        insns = disasm.decode(code, r["eip"], bits, 1)
+        text = f"{insns[0].raw.hex(' ')}  {insns[0].text}" if insns and disasm.available() else code.hex(" ")
     except (ValueError, AutomationError):
-        code = "?"
-    return f"{r['cs']:04x}:{r['eip']:08x} (linear {lin:#x}), bytes {code}"
+        text = "?"
+    sym = _sym_name(v, lin)
+    return f"{r['cs']:04x}:{r['eip']:0{4 if bits == 16 else 8}x} (linear {lin:#x}" + \
+        (f", {sym}" if sym else "") + f"), {text}"
+
+
+_FLAGS = [(0x1, "CF"), (0x4, "PF"), (0x10, "AF"), (0x40, "ZF"), (0x80, "SF"), (0x100, "TF"), (0x200, "IF"),
+          (0x400, "DF"), (0x800, "OF"), (0x20000, "VM")]
+
+
+def _callers(v: VM, r: dict, bits: int, cs_base: int, stack_lin: int, sp: int) -> list[str]:
+    """Return addresses on the stack: values that point just after a call instruction. A scan, not
+    a frame walk (Open Watcom code doesn't keep a BP chain), so treat each as likely, not certain."""
+    try:
+        stack = _read_lin(v, r, stack_lin, 256)
+    except (ValueError, AutomationError):
+        return []
+    real = x86.mode(r) in ("real", "virtual-8086")
+    seg_code: bytes | None = None
+    if bits == 16:
+        try:
+            seg_code = _read_lin(v, r, cs_base, 0x10000)
+        except (ValueError, AutomationError):
+            seg_code = None
+    found: list[str] = []
+    reads = 0
+    step = 2 if bits == 16 else 4
+    i = 0
+    while i + step <= len(stack) and len(found) < 8:
+        val = int.from_bytes(stack[i:i + step], "little")
+        hit = None
+        if bits == 16:
+            # far: off, seg (real mode: seg is a paragraph); then near: off in this code segment
+            if real and i + 4 <= len(stack) and reads < 48:
+                seg = int.from_bytes(stack[i + 2:i + 4], "little")
+                ret = seg * 16 + val
+                t = _symbols(v)
+                plausible = 0x500 <= ret < 0x10FFF0 and (t is None or t.lookup(ret, 0x8000) is not None)
+                if plausible and seg:
+                    reads += 1
+                    try:
+                        code = _read_lin(v, r, ret - 7, 7)
+                        c = disasm.call_ending_at(code, val, 16)
+                        if c is not None and "lcall" in c.text:
+                            hit = (f"{seg:04x}:{val:04x}", ret, c.text, 4)
+                    except (ValueError, AutomationError):
+                        pass
+            if hit is None and seg_code is not None and 7 <= val < len(seg_code):
+                c = disasm.call_ending_at(seg_code[val - 7:val], val, 16)
+                if c is not None and "lcall" not in c.text:
+                    hit = (f"{r['cs']:04x}:{val:04x}", cs_base + val, c.text, 2)
+        elif reads < 48:
+            ret = (cs_base + val) & 0xFFFFFFFF
+            t = _symbols(v)
+            plausible = (t.lookup(ret, 0x8000) is not None) if t is not None else abs(val - r["eip"]) < 0x100000
+            if plausible and val > 7:
+                reads += 1
+                try:
+                    code = _read_lin(v, r, ret - 7, 7)
+                    c = disasm.call_ending_at(code, val, 32)
+                    if c is not None:
+                        hit = (f"{val:08x}", ret, c.text, 4)
+                except (ValueError, AutomationError):
+                    pass
+        if hit is None:
+            i += step
+            continue
+        where, ret, call, size = hit
+        sym = _sym_name(v, ret)
+        found.append(f"  [sp+{i:#x}] -> {where} (linear {ret:#x}" + (f", {sym}" if sym else "") +
+                     f"), after {call}")
+        i += size
+    return found
+
+
+def _stop_report(v: VM, why: str | None = None, heading: bool = True) -> str:
+    """Where the CPU is stopped, in full: symbol, code around it, registers, stack, likely callers."""
+    g = v.gdb
+    r = v.auto.regs()
+    lin = _linear_eip(g) if g is not None else (r["cs_base"] + r["eip"]) & 0xFFFFFFFF
+    eip = r["eip"]
+    cs_base = (lin - eip) & 0xFFFFFFFF
+    bits = _code_bits(v, r)
+    sym = _sym_name(v, lin)
+    w = 4 if bits == 16 else 8
+    lines = []
+    if heading:
+        lines.append(f"{why or 'stopped'} at {r['cs']:04x}:{eip:0{w}x} (linear {lin:#x})" +
+                     (f" in {sym}" if sym else ""))
+    elif sym:
+        lines.append(f"in {sym}")
+    # Code: a few instructions before (from the function's start, when its symbol is known), then
+    # the next ones. A watchpoint stops after the access, so the instruction before did it.
+    before: list[disasm.Insn] = []
+    guessed = False
+    t = _symbols(v)
+    hit = t.lookup(lin, 0x1000) if t is not None else None
+    try:
+        if hit is not None and hit[1]:
+            code = _read_lin(v, r, hit[0].linear, hit[1])
+            before = (disasm.sweep_to(code, eip - hit[1], eip, bits) or [])[-4:]
+        if not before and disasm.available() and hit is None:
+            for back in range(min(24, eip), 0, -1):
+                sw = disasm.sweep_to(_read_lin(v, r, lin - back, back), eip - back, eip, bits)
+                if sw and len(sw) >= 3:
+                    before, guessed = sw[-3:], True
+                    break
+        after = disasm.decode(_read_lin(v, r, lin, 48), eip, bits, 5)
+    except (ValueError, AutomationError) as e:
+        before, after = [], []
+        lines.append(f"code: can't read it ({e})")
+    if before or after:
+        lines.append("code" + (" (the lines before EIP are a guess: no symbol)" if guessed else "") + ":")
+        watch = bool(why) and why.split()[0] in ("write", "read", "access")
+        for n, i in enumerate(before):
+            note = "   <- made the access" if watch and n == len(before) - 1 else ""
+            lines.append(_fmt_insn(r["cs"], bits, i) + note)
+        for n, i in enumerate(after):
+            lines.append(_fmt_insn(r["cs"], bits, i, "=>" if n == 0 else "  "))
+    # Registers
+    fl = " ".join(n for b, n in _FLAGS if r["eflags"] & b)
+    lines.append("eax={eax:08x} ebx={ebx:08x} ecx={ecx:08x} edx={edx:08x}".format(**r))
+    lines.append("esi={esi:08x} edi={edi:08x} ebp={ebp:08x} esp={esp:08x}".format(**r))
+    lines.append(" ".join(f"{s}={r[s]:04x}" for s in ("cs", "ds", "es", "ss", "fs", "gs")) +
+                 f"  eflags={r['eflags']:08x} {fl}")
+    # Stack
+    ss_base = r.get("ss_base", r["ss"] * 16)
+    sp = r["esp"] & (0xFFFF if bits == 16 else 0xFFFFFFFF)
+    stack_lin = (ss_base + sp) & 0xFFFFFFFF
+    try:
+        data = _read_lin(v, r, stack_lin, 32)
+        size = 2 if bits == 16 else 4
+        vals = " ".join(data[k:k + size][::-1].hex() for k in range(0, len(data), size))
+        lines.append(f"stack at ss:{sp:0{w}x} (linear {stack_lin:#x}): {vals}")
+    except (ValueError, AutomationError) as e:
+        lines.append(f"stack: can't read it ({e})")
+    callers = _callers(v, r, bits, cs_base, stack_lin, sp)
+    if callers:
+        lines.append("likely callers (return addresses found on the stack, nearest first):")
+        lines += callers
+    if not disasm.available():
+        lines.append("(no disassembler: pip install capstone for instructions instead of bytes)")
+    return "\n".join(lines)
 
 
 @tool()
-def breakpoint_set(addr: int, kind: str = "exec", length: int = 1, clear: bool = False) -> str:
+def breakpoint_set(addr: int | str, kind: str = "exec", length: int = 1, clear: bool = False) -> str:
     """Stop the CPU when it executes the instruction at addr, or when it writes, reads or accesses
     memory at addr..addr+length (kind "exec", "write", "read" or "access"). clear=True removes it.
 
-    Addresses are linear: in real mode, segment*16 + offset; without paging, physical. Then
-    run_until_break runs to it. Watchpoints stop after the access, with the CPU at the next
-    instruction. Needs vm_start(debugger=True).
+    addr is linear (in real mode, segment*16 + offset; without paging, physical), or a string:
+    "seg:off" in hex ("4118:3aa8", "ds:0bf2"), or with load_symbols a symbol, optionally plus an
+    offset ("TWindow::zoom", "TProgram::deskTop", "formatLine+0x79"). Then run_until_break runs to
+    it. Watchpoints stop after the access, with the CPU at the next instruction; the stop report
+    marks the instruction that made it. Needs vm_start(debugger=True).
     """
     v, g = _debugger()
+    addr, note = _resolve(v, addr)
+    note = _resolve_note(v, addr, note)
     if kind not in BREAK_KINDS or kind == "exec_sw":
         raise ValueError("kind must be exec, write, read or access")
     key = (addr, kind, length)
@@ -2356,7 +2743,7 @@ def breakpoint_set(addr: int, kind: str = "exec", length: int = 1, clear: bool =
     g.set_break(addr, kind, length)
     v.breaks.add(key)
     return f"{kind} breakpoint at {addr:#x}" + (f" ({length} bytes)" if kind != "exec" else "") + \
-        f"; {len(v.breaks)} set"
+        (f" [{note}]" if note else "") + f"; {len(v.breaks)} set"
 
 
 def _resume(v: VM, g: Gdb) -> None:
@@ -2392,7 +2779,17 @@ def run_until_break(timeout_ms: int = 10000) -> str:
     if r.get("stopped") != "debugger":
         return f"no break in {timeout_ms} ms; {_time_note(r)}"
     why = describe_stop(g.recv(timeout=10))
-    return f"{why} at {_where(v, g)}; emulated t={r['ms']}ms"
+    return f"{_stop_report(v, why)}\nemulated t={r['ms']}ms"
+
+
+@tool()
+def debug_where() -> str:
+    """Where the CPU is, in full: the function (with load_symbols), the instructions before and
+    after EIP, registers, the top of the stack, and the likely callers (return addresses found on
+    the stack). Stops the CPU first if it's running; debug_continue lets it go on."""
+    v, g = _debugger()
+    _stop_cpu(v, g)
+    return _stop_report(v)
 
 
 @tool()

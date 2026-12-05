@@ -1,0 +1,184 @@
+"""Symbols from a linker map, placed at the linear addresses a program was loaded at.
+
+Pure functions and a table class, so they can be tested without a VM. Formats:
+
+- Open Watcom wlink maps. 16-bit DOS: "seg:off name", seg a paragraph relative to the load
+  segment (linear = (seg + load_segment) * 16 + off). 32-bit (DOS/32A, DOS/4GW, PMODE/W, LE/LX):
+  "object:offset name", linear = the object's load address + offset.
+- Anything else with one "address name" per line, the address linear (nm output, a hand-made
+  list): "0x1234 name", "00001234 T name".
+"""
+
+from __future__ import annotations
+
+import bisect
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+_WATCOM_SYM = re.compile(r"^([0-9a-fA-F]{4}):([0-9a-fA-F]{4,8})[+*]?\s+(\S.*?)\s*$")
+_WATCOM_GROUP = re.compile(r"^(\w+)\s+([0-9a-fA-F]{4}):([0-9a-fA-F]{4,8})\s+[0-9a-fA-F]+\s*$")
+_PLAIN_SYM = re.compile(r"^(?:0x)?([0-9a-fA-F]+)\s+(?:[A-Za-z]\s+)?(\S.*?)\s*$")
+
+
+@dataclass
+class MapFile:
+    """A parsed map, before it is placed in memory."""
+    kind: str                                   # "watcom16", "watcom32" or "linear"
+    entries: list[tuple[int, int, str]]         # (segment or object, offset, name); segment 0 for linear
+    groups: dict[str, tuple[int, int]] = field(default_factory=dict)    # DGROUP -> (segment, offset)
+
+
+def parse_map(text: str) -> MapFile:
+    """Parse a linker map; raises ValueError if it has no symbols."""
+    lines = text.splitlines()
+    if any("Open Watcom Linker" in l or "WATCOM Linker" in l for l in lines[:5]):
+        groups: dict[str, tuple[int, int]] = {}
+        entries: list[tuple[int, int, str]] = []
+        section = ""
+        wide = False
+        for line in lines:
+            s = line.strip()
+            if s.startswith("|") and s.endswith("|"):
+                section = s.strip("| ").lower()
+                continue
+            if section == "groups":
+                m = _WATCOM_GROUP.match(s)
+                if m:
+                    groups[m[1]] = (int(m[2], 16), int(m[3], 16))
+            elif section == "memory map":
+                m = _WATCOM_SYM.match(s)
+                if m:
+                    wide |= len(m[2]) > 4
+                    entries.append((int(m[1], 16), int(m[2], 16), m[3]))
+        if not entries:
+            raise ValueError("no symbols in the map's Memory Map section (link with option map)")
+        return MapFile("watcom32" if wide else "watcom16", entries, groups)
+    entries = []
+    for line in lines:
+        m = _PLAIN_SYM.match(line.strip())
+        if m:
+            entries.append((0, int(m[1], 16), m[2]))
+    if not entries:
+        raise ValueError("no symbols found: expected an Open Watcom map, or lines of \"address name\"")
+    return MapFile("linear", entries)
+
+
+def short_name(name: str) -> str:
+    """The qualified name in a demangled entry: "void __far TEditor::formatLine( void __far *, ... )"
+    -> "TEditor::formatLine"; "TDeskTop __far * __near TProgram::deskTop" -> "TProgram::deskTop"."""
+    head = name.split("(", 1)[0].rstrip()
+    i = head.find("operator")
+    if i >= 0:
+        start = head.rfind(" ", 0, i) + 1
+        return head[start:].replace(" ", "")
+    return head.split()[-1] if head.split() else name
+
+
+@dataclass
+class Symbol:
+    linear: int
+    name: str           # as the map gives it
+    short: str          # qualified name, for display and lookup
+
+
+class SymbolTable:
+    """Symbols at linear addresses: address -> nearest symbol below, name -> address."""
+
+    def __init__(self, symbols: list[Symbol], source: str, placement: str):
+        self.symbols = sorted(symbols, key=lambda s: s.linear)
+        self._keys = [s.linear for s in self.symbols]
+        self.source = source
+        self.placement = placement      # how the addresses were worked out, for the summary
+
+    def __len__(self) -> int:
+        return len(self.symbols)
+
+    def extend(self, other: "SymbolTable") -> None:
+        self.symbols = sorted(self.symbols + other.symbols, key=lambda s: s.linear)
+        self._keys = [s.linear for s in self.symbols]
+        self.source += f", {other.source}"
+        self.placement += f"; {other.placement}"
+
+    def lookup(self, linear: int, max_distance: int = 0x10000) -> tuple[Symbol, int] | None:
+        """The symbol at or below linear, and the distance to it; None if none within max_distance."""
+        i = bisect.bisect_right(self._keys, linear) - 1
+        if i < 0:
+            return None
+        s = self.symbols[i]
+        d = linear - s.linear
+        return (s, d) if d <= max_distance else None
+
+    def describe(self, linear: int, max_distance: int = 0x10000) -> str | None:
+        """"TEditor::formatLine+0x79", or None."""
+        hit = self.lookup(linear, max_distance)
+        if hit is None:
+            return None
+        s, d = hit
+        return s.short + (f"+{d:#x}" if d else "")
+
+    def find(self, name: str) -> list[Symbol]:
+        """Symbols whose full or short name is name; failing that, whose short name ends with
+        "::name" or whose name contains it (case-sensitive, then not)."""
+        exact = [s for s in self.symbols if name in (s.name, s.short)]
+        if exact:
+            return exact
+        tail = [s for s in self.symbols if s.short.endswith("::" + name)]
+        if tail:
+            return tail
+        part = [s for s in self.symbols if name in s.name]
+        if part:
+            return part
+        low = name.lower()
+        return [s for s in self.symbols if low in s.name.lower()]
+
+    def resolve(self, name: str) -> int:
+        """The address of one symbol; ValueError if none or several match."""
+        hits = self.find(name)
+        addrs = {s.linear for s in hits}
+        if len(addrs) == 1:
+            return hits[0].linear
+        if not hits:
+            raise ValueError(f"no symbol {name!r} in {self.source}")
+        shown = "; ".join(f"{s.short} at {s.linear:#x}" for s in hits[:8])
+        more = f" (and {len(hits) - 8} more)" if len(hits) > 8 else ""
+        raise ValueError(f"{name!r} matches {len(hits)} symbols: {shown}{more}; give more of the name")
+
+
+def place(m: MapFile, source: str, load_segment: int | None = None,
+          bases: dict[int, int] | None = None) -> SymbolTable:
+    """Put a parsed map at linear addresses: a load segment for a 16-bit map, object load addresses
+    for a 32-bit one; a linear map is used as is."""
+    if m.kind == "watcom16":
+        if load_segment is None:
+            raise ValueError("a 16-bit map needs load_segment")
+        syms = [Symbol(((seg + load_segment) & 0xFFFF) * 16 + off, name, short_name(name))
+                for seg, off, name in m.entries]
+        return SymbolTable(syms, source, f"load segment {load_segment:04x}")
+    if m.kind == "watcom32":
+        if not bases:
+            raise ValueError("a 32-bit map needs the load address of each object (bases or anchor)")
+        missing = sorted({obj for obj, _, _ in m.entries} - set(bases))
+        syms = [Symbol((bases[obj] + off) & 0xFFFFFFFF, name, short_name(name))
+                for obj, off, name in m.entries if obj in bases]
+        placement = ", ".join(f"object {o} at {b:#x}" for o, b in sorted(bases.items()))
+        if missing:
+            placement += f" (objects {', '.join(map(str, missing))} not placed)"
+        return SymbolTable(syms, source, placement)
+    return SymbolTable([Symbol(off, name, short_name(name)) for _, off, name in m.entries], source, "linear")
+
+
+def anchor_bases(m: MapFile, name: str, linear: int) -> dict[int, int]:
+    """The load address of the object holding a symbol, from the symbol's known linear address.
+    Only that object is placed: anchor (or give bases for) each object you need."""
+    probe = SymbolTable([Symbol(off, n, short_name(n)) for _, off, n in m.entries], "", "")
+    hits = probe.find(name)
+    objs = {(obj, off) for obj, off, n in m.entries for h in hits if n == h.name}
+    if len(objs) != 1:
+        raise ValueError(f"anchor {name!r} matches {len(objs)} symbols in the map; give more of the name")
+    obj, off = objs.pop()
+    return {obj: linear - off}
+
+
+def load(path: str | Path) -> MapFile:
+    return parse_map(Path(path).expanduser().read_text(errors="replace"))

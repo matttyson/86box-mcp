@@ -8,6 +8,7 @@ dependencies = ["mcp>=2.3", "pillow>=10", "pycdlib>=1.14", "numpy>=1.24", "zstan
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
+disasm = ["capstone>=5"]       # instructions in the debugger's stop reports
 
 [project.scripts]
 box86mcp = "box86mcp.server:main"

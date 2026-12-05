@@ -21,6 +21,14 @@ from .guard import GRACE_S as GUARD_GRACE_S
 from .protocol import SUPPORTED_PROTOCOLS, Automation, AutomationError
 
 
+class DebuggerStopped(AutomationError):
+    """A breakpoint or watchpoint stopped the CPU during a tool's timed command; why says which."""
+
+    def __init__(self, message: str, why: str):
+        super().__init__(message)
+        self.why = why
+
+
 def _env_path(name: str, default: str) -> Path:
     return Path(os.path.expanduser(os.environ.get(name, default)))
 
@@ -358,6 +366,7 @@ class VM:
         self._stub_let_go = False
         self._expect_stop = False      # inside a debugger step or run, a stop is the expected result
         self.breaks: set[tuple[int, str, int]] = set()   # (address, kind, length) set through the stub
+        self.symbols = None            # a symbols.SymbolTable from load_symbols, for this run
 
     def start(self, held: bool = True, window: bool | None = None, extra_args: list[str] | None = None,
               com1_log: bool = False, debugger: bool = False, serial_ports: list[int] | None = None) -> dict:
@@ -521,9 +530,9 @@ class VM:
                                       "call debug_continue, run_until_break or step_instructions first")
             self.gdb_stopped = True
             why = describe_stop(self.gdb.recv(timeout=10))
-            raise AutomationError(f"{what}: a {why} at linear {self.gdb.regs()['eip']:#x} stopped the CPU, "
+            raise DebuggerStopped(f"{what}: a {why} at linear {self.gdb.regs()['eip']:#x} stopped the CPU, "
                                   f"at emulated t={reply.get('ms')}ms; it stays stopped until "
-                                  "debug_continue, run_until_break or step_instructions")
+                                  "debug_continue, run_until_break or step_instructions", why)
         # An 86Box built with the GDB stub starts the CPU stopped until a debugger lets it go, and a
         # debugger that connects and leaves does. Then redo the request; no time has passed.
         port = self._stub_port(wait=2)
