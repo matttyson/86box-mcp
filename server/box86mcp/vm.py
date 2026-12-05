@@ -367,6 +367,8 @@ class VM:
         self._expect_stop = False      # inside a debugger step or run, a stop is the expected result
         self.breaks: set[tuple[int, str, int]] = set()   # (address, kind, length) set through the stub
         self.symbols = None            # a symbols.SymbolTable from load_symbols, for this run
+        self.bp_opts: dict = {}        # breakpoint key -> condition, hits, log options and its hit count
+        self.bp_log: list[str] = []    # lines from logging breakpoints, not yet reported
 
     def start(self, held: bool = True, window: bool | None = None, extra_args: list[str] | None = None,
               com1_log: bool = False, debugger: bool = False, serial_ports: list[int] | None = None) -> dict:

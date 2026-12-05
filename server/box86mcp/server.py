@@ -21,6 +21,7 @@ from . import disk
 from . import keys as K
 from . import x86
 from . import disasm
+from . import expr
 from . import symbols as S
 from .gdbrsp import BREAK_KINDS, Gdb, describe_stop
 from . import serialpeers
@@ -2887,19 +2888,32 @@ def _stop_report(v: VM, why: str | None = None, heading: bool = True) -> str:
         lines += callers
     if not disasm.available():
         lines.append("(no disassembler: pip install capstone for instructions instead of bytes)")
-    return "\n".join(lines)
+    return "\n".join(lines) + _take_log(v)
 
 
 @tool()
-def breakpoint_set(addr: int | str, kind: str = "exec", length: int = 1, clear: bool = False) -> str:
+def breakpoint_set(addr: int | str, kind: str = "exec", length: int = 1, clear: bool = False,
+                   condition: str | None = None, hits: int | None = None, log: str | None = None) -> str:
     """Stop the CPU when it executes the instruction at addr, or when it writes, reads or accesses
     memory at addr..addr+length (kind "exec", "write", "read" or "access"). clear=True removes it.
 
     addr is linear (in real mode, segment*16 + offset; without paging, physical), or a string:
     "seg:off" in hex ("4118:3aa8", "ds:0bf2"), or with load_symbols a symbol, optionally plus an
-    offset ("TWindow::zoom", "TProgram::deskTop", "formatLine+0x79"). Then run_until_break runs to
-    it. Watchpoints stop after the access, with the CPU at the next instruction; the stop report
-    marks the instruction that made it. Needs vm_start(debugger=True).
+    offset ("TWindow::zoom", "TProgram::deskTop", "formatLine+0x79"), or a source line
+    ("stept.cpp:9"). Then run_until_break runs to it. Watchpoints stop after the access, with the
+    CPU at the next instruction; the stop report marks the instruction that made it. Needs
+    vm_start(debugger=True).
+
+    Options (checked by the server each time the CPU reaches the breakpoint, so a busy one slows
+    the run; setting the same breakpoint again replaces them):
+    - condition: stop only when it's true, e.g. "ax == 2", "si > 3 and cx != 0",
+      "word('ds:036e') == 120", "eflags & 0x40". Names: registers (eax, ax, al, ah, esi, si, cs,
+      eip, eflags...) and hits (this breakpoint's count so far, this one included). Functions:
+      byte(a), word(a), dword(a), signed16(x), signed32(x); a is linear or a string as for addr.
+    - hits: stop only from the Nth time on (counting the times the condition was true).
+    - log: don't stop; record a line each time instead (with the place, the source line and these
+      comma-separated expressions, e.g. "ax, word('ss:0ff6')"; "" for just the place). The lines
+      come back with the next run_until_break, until or stepping tool's report.
     """
     v, g = _debugger()
     addr, note = _resolve(v, addr)
@@ -2910,11 +2924,117 @@ def breakpoint_set(addr: int | str, kind: str = "exec", length: int = 1, clear: 
     if clear:
         g.clear_break(addr, kind, length)
         v.breaks.discard(key)
+        v.bp_opts.pop(key, None)
         return f"cleared {kind} breakpoint at {addr:#x}"
+    opts = {"count": 0}
+    if condition:
+        expr.check(condition)
+        opts["condition"] = condition
+    if hits is not None:
+        if hits < 1:
+            raise ValueError("hits counts from 1")
+        opts["hits"] = hits
+    if log is not None:
+        opts["log"] = _log_exprs(log)
     g.set_break(addr, kind, length)
     v.breaks.add(key)
+    if len(opts) > 1:
+        v.bp_opts[key] = opts
+    else:
+        v.bp_opts.pop(key, None)
+    extra = [f"if {condition}"] if condition else []
+    extra += [f"from hit {hits}"] if hits else []
+    extra += ["log only, doesn't stop"] if log is not None else []
     return f"{kind} breakpoint at {addr:#x}" + (f" ({length} bytes)" if kind != "exec" else "") + \
-        (f" [{note}]" if note else "") + f"; {len(v.breaks)} set"
+        (f" [{note}]" if note else "") + (f" ({'; '.join(extra)})" if extra else "") + f"; {len(v.breaks)} set"
+
+
+def _log_exprs(log: str) -> list[str]:
+    """The comma-separated expressions of a log option, each checked."""
+    if not log.strip():
+        return []
+    import ast
+    try:
+        tree = ast.parse(f"({log},)", mode="eval")
+    except SyntaxError as e:
+        raise ValueError(f"can't parse log {log!r}: {e.msg}") from None
+    src = f"({log},)"
+    out = [ast.get_source_segment(src, e) for e in tree.body.elts]
+    for e in out:
+        expr.check(e)
+    return out
+
+
+def _bp_funcs(v: VM, r: dict) -> dict:
+    def rd(n):
+        def f(a):
+            lin = _resolve(v, a)[0] if isinstance(a, str) else a
+            return int.from_bytes(_read_lin(v, r, lin & 0xFFFFFFFF, n), "little")
+        return f
+    return {"byte": rd(1), "word": rd(2), "dword": rd(4),
+            "signed16": lambda x: (x & 0xFFFF) - (0x10000 if x & 0x8000 else 0),
+            "signed32": lambda x: (x & 0xFFFFFFFF) - (1 << 32 if x & 0x80000000 else 0)}
+
+
+def _stopping_breaks(v: VM, why: str, eip: int) -> list:
+    """The user's breakpoints that this stop came from."""
+    m = re.match(r"(write to|read of|access to) (0x[0-9a-f]+)", why or "")
+    if m:
+        kind = {"write to": ("write", "access"), "read of": ("read", "access"), "access to": ("access",)}[m[1]]
+        a = int(m[2], 16)
+        return [k for k in v.breaks if k[1] in kind and k[0] <= a < k[0] + max(k[2], 1)]
+    return [k for k in v.breaks if k[1] == "exec" and k[0] == eip]
+
+
+def _wanted_stop(v: VM, why: str) -> bool:
+    """Whether a stop at one of the user's breakpoints should be reported: False if every
+    breakpoint it came from has a condition that is false, a hit count not yet reached, or only
+    logs (the log line is recorded here)."""
+    r, _, eip, _ = _frame_state(v)
+    keys = _stopping_breaks(v, why, eip)
+    if not keys or any(k not in v.bp_opts for k in keys):
+        return True
+    stop = False
+    names = funcs = None
+    for k in keys:
+        o = v.bp_opts[k]
+        if names is None:
+            names, funcs = expr.register_names(r), _bp_funcs(v, r)
+        names["hits"] = o["count"] + 1
+        if "condition" in o:
+            try:
+                ok = expr.evaluate(o["condition"], names, funcs)
+            except Exception as e:      # a bad read or name: stop and say so, rather than run past
+                v.bp_log.append(f"condition {o['condition']!r} failed at {eip:#x}: {e}; stopped")
+                return True
+            if not ok:
+                continue
+        o["count"] += 1
+        if o["count"] < o.get("hits", 1):
+            continue
+        if "log" in o:
+            vals = []
+            for e in o["log"]:
+                try:
+                    val = expr.evaluate(e, names, funcs)
+                    vals.append(f"{e}={val:#x}" if isinstance(val, int) and not isinstance(val, bool) else f"{e}={val}")
+                except Exception as err:
+                    vals.append(f"{e}=<{err}>")
+            where = _sym_name(v, eip) or ""
+            v.bp_log.append(f"[{o['count']}] {r['cs']:04x}:{r['eip']:04x} {where}".rstrip() +
+                            (f"  {', '.join(vals)}" if vals else "") + (f"  ({why})" if why != "breakpoint" else ""))
+            continue
+        stop = True
+    return stop
+
+
+def _take_log(v: VM, limit: int = 100) -> str:
+    """The logging breakpoints' lines since the last report, for the end of a report."""
+    lines, v.bp_log = v.bp_log, []
+    if not lines:
+        return ""
+    shown = lines if len(lines) <= limit else lines[:limit // 2] + [f"... {len(lines) - limit} more ..."] + lines[-limit // 2:]
+    return f"\nlog ({len(lines)} line{'s' if len(lines) != 1 else ''}):\n  " + "\n  ".join(shown)
 
 
 def _resume(v: VM, g: Gdb) -> None:
@@ -2961,7 +3081,7 @@ def _run_to(v: VM, g: Gdb, targets: set[int], accept, timeout_ms: int) -> str | 
             _, _, eip, stack = _frame_state(v)
             if eip in targets and accept(eip, stack):
                 return "target"
-            if eip not in mine:
+            if (eip not in mine or why != "breakpoint") and _wanted_stop(v, why):
                 return why                  # one of the user's breakpoints or watchpoints
     finally:
         for k in temp:
@@ -3239,13 +3359,34 @@ def run_until_break(timeout_ms: int = 10000) -> str:
     until debug_continue.
     """
     v, g = _debugger()
-    _resume(v, g)
-    with v.expecting_stop():
-        r = v.auto.step(timeout_ms)
-    if r.get("stopped") != "debugger":
-        return f"no break in {timeout_ms} ms; {_time_note(r)}"
-    why = describe_stop(g.recv(timeout=10))
-    return f"{_stop_report(v, why)}\nemulated t={r['ms']}ms"
+    start = v.auto.status()["ms"]
+    while True:
+        left = start + timeout_ms - v.auto.status()["ms"]
+        if left <= 0:
+            return f"no break in {timeout_ms} ms{_take_log(v)}"
+        _resume(v, g)
+        with v.expecting_stop():
+            r = v.auto.step(left)
+        if r.get("stopped") != "debugger":
+            return f"no break in {timeout_ms} ms; {_time_note(r)}{_take_log(v)}"
+        why = describe_stop(g.recv(timeout=10))
+        v.gdb_stopped = True
+        if _wanted_stop(v, why):
+            return f"{_stop_report(v, why)}\nemulated t={r['ms']}ms{_take_log(v)}"
+
+
+@tool()
+def until(addr: int | str, timeout_ms: int = 10000) -> str:
+    """Run to addr once, as a breakpoint that clears itself: a number (linear), "seg:off", a symbol
+    or a source line ("stept.cpp:22"). One of your own breakpoints may stop the CPU first; the
+    report says which. Needs vm_start(debugger=True)."""
+    v, g = _debugger()
+    lin, note = _resolve(v, addr)
+    why = _run_to(v, g, {lin}, lambda e, sp: True, timeout_ms)
+    if why is None:
+        return f"didn't reach {lin:#x} in {timeout_ms} ms{_take_log(v)}"
+    head = f"reached {addr}" if why == "target" else f"stopped before reaching {addr}: {why}"
+    return f"{head}\n{_stop_report(v, None if why == 'target' else why)}{_take_log(v)}"
 
 
 @tool()
