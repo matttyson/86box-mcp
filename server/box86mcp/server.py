@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import sys
+import select
 import threading
 import time
 from pathlib import Path
@@ -625,19 +626,23 @@ def _has_serial(name: str) -> bool:
     return any(n == name for n, _ in _serial_peers) or any(e.vm_name == name for link in _serial_links for e in link)
 
 
-def _pump_serial(states) -> None:
-    """Between quanta: move bytes over the serial links and to and from the host-side peers."""
+def _pump_serial(states) -> int:
+    """Between quanta: move bytes over the serial links and to and from the host-side peers.
+    Returns how many bytes moved, or are still waiting to (so the real-time pump keeps up its pace)."""
+    moved = 0
     if _serial_peers:
-        _pump_serial_peers(states)
+        moved += _pump_serial_peers(states)
     if _serial_links:
-        _pump_serial_links(states)
+        moved += _pump_serial_links(states)
+    return moved
 
 
-def _pump_serial_links(states) -> None:
+def _pump_serial_links(states) -> int:
     """Each end's new output becomes the other end's input, and each end's DTR and RTS become the
     other's DSR/DCD and CTS, as a null-modem cable wires them. Both VMs are held here, so where the
     bytes land in emulated time doesn't depend on the host."""
     running = {n: st for n, st in states}
+    moved = 0
     for a, b in _serial_links:
         if a.vm_name not in running or b.vm_name not in running:
             continue
@@ -658,7 +663,9 @@ def _pump_serial_links(states) -> None:
                 taken = auto[dst].serial_in(dst.port, data)
                 src.sent += taken
                 src.carry = data[taken:]        # the peer's UART is behind: the rest goes next quantum
+                moved += len(data)
             _set_link_lines(auto[dst], dst, out[src], out[dst])
+    return moved
 
 
 # How a cable drives a port's CTS, DSR and DCD, from the far end's and its own DTR and RTS.
@@ -754,8 +761,9 @@ class _PeerEnd:
 _serial_peers: dict[tuple[str, int], _PeerEnd] = {}    # (VM name, port) -> its peer
 
 
-def _pump_serial_peers(states) -> None:
+def _pump_serial_peers(states) -> int:
     running = {n: st for n, st in states}
+    moved = 0
     for (name, port), end in list(_serial_peers.items()):
         st = running.get(name)
         if st is None:
@@ -772,6 +780,7 @@ def _pump_serial_peers(states) -> None:
             peer.baud = next((p.get("baud") for p in auto.info().get("serial", []) if p["port"] == port), None)
         peer.from_guest(r["data"], r["ms"], bool(r["dtr"]), bool(r["rts"]))
         data = end.carry + peer.to_guest(r["ms"])
+        moved += len(r["data"]) + len(data)
         if data:
             taken = auto.serial_in(port, data)
             end.to_guest += taken
@@ -783,6 +792,7 @@ def _pump_serial_peers(states) -> None:
             end.lines = lines
             cts, dsr, dcd, ri = lines
             end.trace.set_lines(r["ms"], "peer", cts=cts, dsr=dsr, dcd=dcd, ri=ri)
+    return moved
 
 
 def _detach_serial(name: str, port: int | None = None) -> list[str]:
@@ -833,8 +843,10 @@ def serial_attach(port: int = 1, peer: str = "modem", dial: dict[str, str] | Non
     latest events, and log (a file path) also writes every event to that file as it happens, with
     emulated ms, host seconds, direction, hex and ASCII. Use it to debug a serial protocol.
 
-    Bytes move every lockstep quantum (10 ms of emulated time) while the VM runs, held or not; a VM
-    with a peer steps in quanta so traffic flows during step and the wait tools too. The far end runs
+    A held VM moves bytes every lockstep quantum (10 ms of emulated time): it steps in quanta so
+    traffic flows during step and the wait tools too. A released VM's bytes move in host time: the
+    peer's bytes reach the guest as soon as they arrive, and the guest's output is collected every
+    1 ms while traffic flows (every 10 ms once the line has been quiet for 200 ms). The far end runs
     on the host's clock, so these sessions aren't reproducible run to run the way a held VM alone is.
     """
     name = _current
@@ -883,7 +895,7 @@ def serial_status() -> list[dict]:
 def serial_trace(port: int = 1, last: int = 40, since_ms: int | None = None, ascii: bool = True,
                  lines: bool = True, clear: bool = False) -> str:
     """The latest traffic on a COM port that has a serial_attach peer or a serial_link: one line per
-    chunk moved in a 10 ms quantum, as `emulated_ms host_s direction hex |ascii|`, plus handshake line
+    chunk moved (per 10 ms quantum when held; as it arrives, or per 1-10 ms poll, when released), as `emulated_ms host_s direction hex |ascii|`, plus handshake line
     changes (guest DTR/RTS, the peer's CTS/DSR/DCD/RI). "COM1>" is the guest sending, "<COM1" bytes
     reaching it; on a link, end A's output and end B's. The trace is always on and keeps the last
     4000 events; serial_attach(log=...) or serial_link(log=...) also writes everything to a file.
@@ -912,28 +924,68 @@ def serial_trace(port: int = 1, last: int = 40, since_ms: int | None = None, asc
 
 _pump_thread: threading.Thread | None = None
 
+# Real-time pump pacing (host seconds). Bytes from a host peer wake the pump at once; the guest's
+# output has to be polled (86Box doesn't announce it), quickly while traffic flows and slowly when
+# the link has been quiet for a while, so an idle link costs 100 polls a second, not 1000.
+_PUMP_FAST_S = 0.001
+_PUMP_IDLE_S = 0.01
+_PUMP_LINGER_S = 0.2
+
+
+def _peer_wait_fds(names: set) -> list:
+    """Wake-up descriptors of the peers on these (released) VMs. A held VM's peer is left out:
+    its bytes wait for the VM to step, and its readable pty would keep the pump spinning."""
+    fds = []
+    for (name, _port), end in list(_serial_peers.items()):
+        if name not in names:
+            continue
+        try:
+            fds += end.peer.wait_fds()
+        except Exception:
+            pass
+    return fds
+
 
 def _ensure_serial_pump_thread() -> None:
     """Released (real-time) VMs don't step through the server, so a thread pumps their peers and
-    links every 10 ms of host time. Held VMs are pumped as they step."""
+    links: at once when a host peer has bytes for the guest, every 1 ms while traffic flows, and
+    every 10 ms once the link has been quiet for 200 ms. Held VMs are pumped as they step."""
     global _pump_thread
     if _pump_thread and _pump_thread.is_alive():
         return
 
     def run():
+        last_traffic = 0.0
+        free_names: set = set()
         while _serial_peers or _serial_links:
-            time.sleep(0.01)
+            busy = time.monotonic() - last_traffic < _PUMP_LINGER_S
+            timeout = _PUMP_FAST_S if busy else _PUMP_IDLE_S
+            fds = _peer_wait_fds(free_names)
+            woke = False
+            try:
+                if fds:
+                    woke = bool(select.select(fds, [], [], timeout)[0])
+                else:
+                    time.sleep(timeout)
+            except (OSError, ValueError):
+                time.sleep(timeout)      # a peer closed under us; the next round lists the rest
             if not _lock.acquire(timeout=0.05):
                 continue                 # a tool call is running; it pumps if it steps
+            moved = 0
             try:
                 _save_current()
                 free = [(n, st) for n, st in _running_states() if not st.held and _has_serial(n)]
+                free_names = {n for n, _ in free}
                 if free:
-                    _pump_serial(free)
+                    moved = _pump_serial(free)
+                    if moved:
+                        last_traffic = time.monotonic()
             except Exception:
                 pass
             finally:
                 _lock.release()
+            if woke and not moved:
+                time.sleep(_PUMP_FAST_S)  # readable but nothing to move: never spin faster than this
 
     _pump_thread = threading.Thread(target=run, name="serial-pump", daemon=True)
     _pump_thread.start()

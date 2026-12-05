@@ -49,6 +49,11 @@ class Peer:
     def lines(self) -> Lines:
         return Lines()
 
+    def wait_fds(self) -> list:
+        """File descriptors (or sockets) that become readable when the peer has bytes for the
+        guest, so the real-time pump can wake at once instead of on its next poll."""
+        return []
+
     def describe(self) -> dict:
         return {"peer": self.kind}
 
@@ -340,6 +345,10 @@ class Modem(Peer):
     def lines(self) -> Lines:
         return Lines(cts=True, dsr=True, dcd=bool(self.sock) or self.s.dcd_mode == 0)
 
+    def wait_fds(self) -> list:
+        # Offline (command mode) the far end's bytes stay unread, so the socket would stay readable.
+        return [self.sock] if self.sock and self.online else []
+
     def describe(self) -> dict:
         return {"peer": self.kind, "connected": bool(self.sock), "online": self.online,
                 "default": self.default, "dial": dict(self.dial_map), "log": self.log[-20:]}
@@ -392,6 +401,9 @@ class PtyPeer(Peer):
             if e.errno == errno.EIO:
                 return b""
             raise
+
+    def wait_fds(self) -> list:
+        return [self.master]
 
     def describe(self) -> dict:
         return {"peer": self.kind, "path": self.path, "link": self.link}
@@ -466,6 +478,9 @@ class TcpPeer(Peer):
     def lines(self) -> Lines:
         up = self.client is not None
         return Lines(cts=True, dsr=up, dcd=up)
+
+    def wait_fds(self) -> list:
+        return [self.client] if self.client else [self.server]
 
     def describe(self) -> dict:
         return {"peer": self.kind, "address": f"{self.address[0]}:{self.address[1]}",
