@@ -2462,8 +2462,10 @@ def load_symbols(path: str, load_segment: int | str | None = None, bases: dict[s
     function the CPU is in. The table belongs to this run of the VM; append=True adds to it.
 
     Maps: Open Watcom wlink (option map), 16-bit and 32-bit; Borland TLINK (/m or /s; /l adds
-    line numbers, so "FILE.CPP:19" works as an address and stops show the line); or plain "address name" lines with
-    linear addresses (nm output).
+    line numbers, so "FILE.CPP:19" works as an address and stops show the line). An Open Watcom
+    map picks up line numbers from the program's DWARF debug information next to it (compile -d1
+    or -d2, link "debug dwarf all"): FOO.SYM (option symfile) or FOO.EXE with it appended. Or plain
+    "address name" lines with linear addresses (nm output).
 
     Where the program sits in memory:
     - 16-bit DOS (seg:off map): load_segment, the paragraph the image was loaded at (PSP + 10h),
@@ -2523,7 +2525,8 @@ def load_symbols(path: str, load_segment: int | str | None = None, bases: dict[s
     else:
         v.symbols = t
     out = [f"{len(t)} symbols ({m.kind}) from {t.source}: {t.placement}{how}" +
-           (f", {len(t.lines)} line numbers" if t.lines else "")]
+           (f", {len(t.lines)} line numbers" if t.lines else "") +
+           (f" (from {m.debug_source})" if m.debug_source and t.lines else "")]
     try:
         r = v.auto.regs()
         lin = (r["cs_base"] + r["eip"]) & 0xFFFFFFFF
@@ -2627,6 +2630,7 @@ def break_at_program_start(map_path: str, command: str | None = None, timeout_ms
     v.symbols = t
     head = (f"{name} started: PSP {psp:04x}, load segment {seg:04x}; {len(t)} symbols from {t.source}" +
             (f", {len(t.lines)} line numbers" if t.lines else "") +
+            (f" (from {m.debug_source})" if m.debug_source and t.lines else "") +
             f". Stopped after its first DOS call (INT 21h AH={ah:02x}h), before main.")
     return head + "\n" + _stop_report(v, f"its first DOS call returned")
 

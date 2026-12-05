@@ -37,7 +37,9 @@ class MapFile:
     kind: str                                   # "watcom16", "borland16", "watcom32" or "linear"
     entries: list[tuple[int, int, str]]         # (segment or object, offset, name); segment 0 for linear
     groups: dict[str, tuple[int, int]] = field(default_factory=dict)    # DGROUP -> (segment, offset)
-    lines: list[tuple[int, int, str]] = field(default_factory=list)     # (segment, offset, "FILE.C:12")
+    lines: list[tuple[int, int, str]] = field(default_factory=list)     # (segment or object, offset, "FILE.C:12")
+    debug_source: str | None = None             # the file the lines came from, when not the map
+    modules: dict[str, str] = field(default_factory=dict)   # object stem -> source file name (Watcom)
 
 
 SEG16 = ("watcom16", "borland16")       # seg:off maps, placed from a load segment
@@ -93,6 +95,7 @@ def parse_map(text: str) -> MapFile:
     if any("Open Watcom Linker" in l or "WATCOM Linker" in l for l in lines[:5]):
         groups: dict[str, tuple[int, int]] = {}
         entries: list[tuple[int, int, str]] = []
+        modules: dict[str, str] = {}
         section = ""
         wide = False
         for line in lines:
@@ -105,13 +108,18 @@ def parse_map(text: str) -> MapFile:
                 if m:
                     groups[m[1]] = (int(m[2], 16), int(m[3], 16))
             elif section == "memory map":
+                if s.startswith("Module:"):
+                    mm = re.match(r"Module:\s*(.*?)\((.*)\)\s*$", s)
+                    if mm and Path(mm[2].replace("\\", "/")).suffix.lower() not in ("", ".o", ".obj"):
+                        src = Path(mm[2].replace("\\", "/")).name
+                        modules[Path(src).stem.lower()] = src
                 m = _WATCOM_SYM.match(s)
                 if m:
                     wide |= len(m[2]) > 4
                     entries.append((int(m[1], 16), int(m[2], 16), m[3]))
         if not entries:
             raise ValueError("no symbols in the map's Memory Map section (link with option map)")
-        return MapFile("watcom32" if wide else "watcom16", entries, groups)
+        return MapFile("watcom32" if wide else "watcom16", entries, groups, modules=modules)
     if any(l.split() == ["Start", "Stop", "Length", "Name", "Class"] for l in lines[:10]):
         return _parse_borland(lines)
     entries = []
@@ -204,10 +212,16 @@ class SymbolTable:
     def find_line(self, spec: str) -> list[int]:
         """The addresses of "FILE.CPP:19" (file name case ignored, the path may be left out)."""
         f, _, n = spec.rpartition(":")
-        f = f.lower()
-        return [a for a, l in self.lines
-                if l.rpartition(":")[2] == n and (l.rpartition(":")[0].lower() == f or
-                                                  l.rpartition(":")[0].lower().endswith(("\\" + f, "/" + f)))]
+        f = f.lower().replace("\\", "/")
+        want = f.rsplit("/", 1)[-1]
+
+        def same(lf: str) -> bool:
+            lf = lf.lower().replace("\\", "/")
+            if lf == f or lf.endswith("/" + f) or lf.rsplit("/", 1)[-1] == want:
+                return True
+            # an object name (Open Watcom -d1 doesn't record the source): match by stem
+            return Path(lf).suffix in (".o", ".obj") and Path(lf).stem == Path(want).stem
+        return [a for a, l in self.lines if l.rpartition(":")[2] == n and same(l.rpartition(":")[0])]
 
     def find(self, name: str) -> list[Symbol]:
         """Symbols whose full or short name is name; failing that, whose short name ends with
@@ -259,10 +273,11 @@ def place(m: MapFile, source: str, load_segment: int | None = None,
         missing = sorted({obj for obj, _, _ in m.entries} - set(bases))
         syms = [Symbol((bases[obj] + off) & 0xFFFFFFFF, name, short_name(name))
                 for obj, off, name in m.entries if obj in bases]
+        lines = [((bases[obj] + off) & 0xFFFFFFFF, l) for obj, off, l in m.lines if obj in bases]
         placement = ", ".join(f"object {o} at {b:#x}" for o, b in sorted(bases.items()))
         if missing:
             placement += f" (objects {', '.join(map(str, missing))} not placed)"
-        return SymbolTable(syms, source, placement)
+        return SymbolTable(syms, source, placement, lines)
     return SymbolTable([Symbol(off, name, short_name(name)) for _, off, name in m.entries], source, "linear")
 
 
@@ -294,5 +309,50 @@ def find_psps(mem: bytes, name: str) -> list[int]:
     return out
 
 
+def debug_info_for(map_path: Path) -> Path | None:
+    """Open Watcom DWARF next to a map: FOO.SYM (wlink option symfile), else FOO.EXE (or .EXP,
+    .COM) with the debug information appended. Any case of the names."""
+    from . import dwarfline
+    stem = map_path.stem.lower()
+    try:
+        near = {f.name.lower(): f for f in map_path.parent.iterdir() if f.is_file()}
+    except OSError:
+        return None
+    for ext in (".sym", ".exe", ".exp", ".com"):
+        f = near.get(stem + ext)
+        if f is not None:
+            with open(f, "rb") as fh:
+                head = fh.read(4)
+                fh.seek(max(0, f.stat().st_size - 16))
+                tail = fh.read(16)
+            if head == dwarfline.ELF_MAGIC or tail[:3] == dwarfline.TRAILER:
+                return f
+    return None
+
+
+def add_debug_lines(m: MapFile, debug_path: str | Path) -> int:
+    """Add the line numbers from Open Watcom DWARF (a .sym, or an executable with it appended) to
+    a map; returns how many rows. Segments and objects number as in the map."""
+    from . import dwarfline
+    rows = dwarfline.lines_from_file(debug_path) or []
+    def source(f: str) -> str:
+        # -d1 records the object, not the source: the map names the source of library modules
+        name = Path(f.replace("\\", "/")).name
+        if Path(name).suffix.lower() in (".o", ".obj"):
+            return m.modules.get(Path(name).stem.lower(), name)
+        return name
+    m.lines += [(seg, off, f"{source(f)}:{line}") for seg, off, f, line in rows]
+    return len(rows)
+
+
 def load(path: str | Path) -> MapFile:
-    return parse_map(Path(path).expanduser().read_text(errors="replace"))
+    """A map; for an Open Watcom map without line numbers, with those of its debug information
+    when that is next to it (debug_info_for)."""
+    path = Path(path).expanduser()
+    m = parse_map(path.read_text(errors="replace"))
+    if m.kind in ("watcom16", "watcom32") and not m.lines:
+        dbg = debug_info_for(path)
+        if dbg is not None:
+            add_debug_lines(m, dbg)
+            m.debug_source = dbg.name
+    return m

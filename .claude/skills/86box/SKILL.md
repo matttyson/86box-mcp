@@ -105,7 +105,8 @@ measure the host renderer.
 - `load_symbols(map)` first if you have the program's linker map (Open Watcom 16/32-bit, Borland
   TLINK, or "address name" lines): a 16-bit DOS program's load segment is found from DOS's memory
   blocks once it has started (the map named like the EXE); a 32-bit one needs `bases` or
-  `anchor="symbol=linear"`. A Borland map linked with `/l` adds line numbers: `"FILE.CPP:19"` is
+  `anchor="symbol=linear"`. Line numbers come from a Borland map linked with `/l`, or from Open
+  Watcom DWARF next to the map (`-d1`, `debug dwarf all`: FOO.SYM or FOO.EXE): `"FILE.CPP:19"` is
   then an address too, and stops show the line. `symbol_lookup` goes both ways.
 - `break_at_program_start(map, command="PROG args")` types the command and stops at the program's
   first DOS call (before `main`) with its map loaded: the way to debug a program that runs too
