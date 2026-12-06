@@ -23,6 +23,10 @@ class GdbError(RuntimeError):
 class Gdb:
     def __init__(self, host: str = "127.0.0.1", port: int = 12345, timeout: float = 10.0):
         self.sock = socket.create_connection((host, port), timeout=timeout)
+        # Every request and reply is a few small writes (an ack, then a packet). With Nagle's
+        # algorithm the packet waits for the peer to ACK the ack, and its delayed ACK holds it about
+        # 40 ms: each request took 41-82 ms instead of about 1 ms.
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buf = b""
         # GDB acks on connecting. 86Box's stub waits for an ack before it writes any response, on
         # the emulator thread, so without this the first query blocks the emulator.
