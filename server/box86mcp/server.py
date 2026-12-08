@@ -1870,7 +1870,7 @@ def _screen_key(v: VM, region: list[int] | None, ignore_rows: list[int] | None, 
 def wait_for_screen(until: str = "settle", settle_ms: int = 300, timeout_ms: int = 10000,
                     poll_ms: int | None = None, region: list[int] | None = None,
                     ignore_rows: list[int] | None = None, chars_only: bool = False,
-                    keys: list[str] | None = None) -> list | str:
+                    keys: list[str] | None = None) -> list:
     """Run until the screen changes, or until it stops changing: instead of guessing how long to
     step after a key or click.
 

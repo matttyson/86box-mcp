@@ -72,3 +72,47 @@ def test_timeout_in_graphics_mode(fake):
     fake(change_at_ms=None)
     head = _head(srv.wait_for_screen("change", timeout_ms=400))
     assert head.startswith("TIMED OUT after 400 ms")
+
+
+class FakeText:
+    mode, cols, rows = 3, 80, 25
+
+    def __init__(self, ms):
+        self.lines = [("C:\\>" if ms < 300 else "C:\\>dir").ljust(80)] + [" " * 80] * 24
+        self.attrs = [b"\x07" * 80] * 25
+
+    def render(self):
+        return "\n".join(l.rstrip() for l in self.lines)
+
+
+class FakeTextAuto(FakeAuto):
+    def text(self):
+        return FakeText(self.ms)
+
+
+def _through_mcp(name, args):
+    """Call a tool as a client would, through the MCP library's result conversion."""
+    import asyncio
+    return asyncio.run(srv.mcp.call_tool(name, args))
+
+
+def _texts(result):
+    assert not result.is_error
+    content = result.content
+    return [c.text for c in content if getattr(c, "type", None) == "text"], \
+           [c for c in content if getattr(c, "type", None) == "image"]
+
+
+def test_graphics_result_through_mcp(fake):
+    fake(change_at_ms=500)
+    texts, images = _texts(_through_mcp("wait_for_screen", {"until": "change", "timeout_ms": 2000}))
+    assert len(images) == 1 and texts[-1].startswith("changed after 500 ms")
+
+
+def test_text_result_through_mcp(monkeypatch):
+    auto = FakeTextAuto(None)
+    monkeypatch.setattr(srv, "_vm", FakeVM(auto))
+    monkeypatch.setattr(srv, "_held", True)
+    monkeypatch.setattr(srv, "_step", lambda ms: auto.step(ms))
+    texts, images = _texts(_through_mcp("wait_for_screen", {"until": "change", "timeout_ms": 2000}))
+    assert not images and texts[0].startswith("changed after 300 ms") and "C:\\>dir" in texts[0]
