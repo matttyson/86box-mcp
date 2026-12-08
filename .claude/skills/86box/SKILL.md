@@ -58,7 +58,8 @@ the cases above, and say why.
 - **Waiting for a reaction:** `wait_for_screen("change", keys=[...])` presses keys and runs until the
   screen reacts; `wait_for_screen("settle")` until it stops changing. `ignore_rows` for clocks (Turbo
   Vision's status line), `chars_only` for a text-mode mouse pointer, `region` for one window.
-- **Graphics:** `screenshot`. Compare frames rather than guessing from one.
+- **Graphics:** `screenshot`, at the display's resolution: its pixels are the coordinates `mouse_to`
+  and `tablet` take (`max_width` scales it down, for big modes). Compare frames rather than guessing from one.
 - **Keyboard:** `type_text("dir\n")`, `press_keys(["ctrl+alt+delete"])` (a combo is one string; a list
   presses its items one after another), or `act(hold_keys, ms)` to hold keys for an exact time and get the
   frame at the end: one turn of a real-time game. `"pause"` and `"ctrl+break"` send the real sequences

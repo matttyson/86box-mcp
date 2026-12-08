@@ -1381,10 +1381,19 @@ def reset(kind: str = "hard") -> str:
 
 
 @tool()
-def screenshot(max_width: int = 640) -> list:
-    """The current frame as an image, scaled down to max_width pixels wide (0 = native size)."""
+def screenshot(max_width: int = 0) -> list:
+    """The current frame as an image, at the display's own resolution, so its pixels are the
+    coordinates mouse_to, tablet and wait_for_screen's region take. max_width scales it down to
+    that many pixels wide (smaller images, for large modes); the result then says so."""
     png, info = _snapshot(max_width)
-    return [Image(data=png, format="png"), f"{info['w']}x{info['h']} native, {_time_note(info)}"]
+    return [Image(data=png, format="png"), f"{info['w']}x{info['h']} native{_scaled_note(info, max_width)}, "
+                                           f"{_time_note(info)}"]
+
+
+def _scaled_note(info: dict, max_width: int) -> str:
+    if not max_width or info["w"] <= max_width:
+        return ""
+    return f", scaled to {max_width}x{round(info['h'] * max_width / info['w'])} (x{max_width / info['w']:.3f})"
 
 
 @tool()
@@ -1842,11 +1851,12 @@ def mouse_to(x: int, y: int, pointer_addr: int | None = None, hotspot: str = "to
 
 @tool()
 def act(hold_keys: list[str] | None = None, ms: int = 150, mouse_dx: int = 0, mouse_dy: int = 0,
-        mouse_buttons: int = 0, max_width: int = 480) -> list:
+        mouse_buttons: int = 0, max_width: int = 0) -> list:
     """Game-loop primitive: hold keys (and mouse) for ms of emulated time, release, return a screenshot.
 
     With the machine held, the game is frozen between calls, so each call is one turn. Example for DOOM:
     act(["up","ctrl"], 200) = run forward firing for 0.2 s.
+    The frame is at the display's resolution; max_width scales it down (as screenshot does).
     """
     v = vm()
     codes = [c for combo in (hold_keys or []) for c in K.parse_combo(combo)]
@@ -1964,7 +1974,7 @@ def _screen_result(v: VM, head: str, t):
     note = _time_note(v.auto.status())
     if t is not None:
         return f"{head}; {note}\n{t.render()}"
-    png, info = _snapshot(640)
+    png, info = _snapshot(0)
     return [Image(data=png, format="png"), f"{head}; {note}"]
 
 
