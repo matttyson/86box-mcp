@@ -664,8 +664,21 @@ def vm_info() -> dict:
     hard_resets/soft_resets count every CPU reset, including ones the guest causes itself (a triple
     fault, or a reboot through the keyboard controller). A soft_resets count that goes up unexpectedly
     usually means a crash. speed_percent is measured while running; 100 = real time.
+    Each floppy and CD-ROM gives its image as a plain path, with write_protected true or false.
     """
-    return vm().auto.info()
+    return _media_paths(vm().auto.info())
+
+
+def _media_paths(info: dict) -> dict:
+    """86Box marks a write-protected image by a wp:// prefix on its path: give the path as it is on
+    disk, and say so in write_protected instead."""
+    for kind in ("floppy", "cdrom"):
+        for m in info.get(kind, []):
+            f = m.get("file") or ""
+            m["write_protected"] = f.startswith("wp://")
+            if m["write_protected"]:
+                m["file"] = f[len("wp://"):]
+    return info
 
 
 def _running_states() -> list[tuple[str, _VMState]]:
