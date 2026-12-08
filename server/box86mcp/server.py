@@ -1549,7 +1549,9 @@ def _type(text: str, ms_per_key: int) -> None:
 
 @tool()
 def type_text(text: str, ms_per_key: int = 50) -> str:
-    """Type text on the emulated keyboard (US layout). Use \\n for Enter."""
+    """Type text on the emulated keyboard (US layout). A line break in text presses Enter: put an
+    actual newline character in the string. A backslash followed by n is typed as those two
+    characters, as DOS paths need (C:\\NEW)."""
     _type(text, ms_per_key)
     return f"typed {len(text)} chars; {_time_note(vm().auto.status())}"
 
