@@ -39,6 +39,10 @@ the cases above, and say why.
 - The VM's `86box.cfg` is put back as it was before `vm_start` when 86Box exits, however it exits
   (mounted media, image history, serial and debugger settings all undone), so a VM the person also
   runs from the 86Box manager is left as they had it. `vm_start(keep_config=True)` keeps the changes.
+- **Handing a VM to the person:** a held VM ignores what they type or click in its window until a
+  tool runs time. When they want to use it, `vm_handoff()` releases it to real time and lets go: it
+  keeps running in its window, also after this server exits, until they close it. Needs
+  `window=True`. Don't leave a person a held VM.
 - `vm_restart(commands=[...], wait_text=...)` reboots a stuck guest and runs commands to get back to
   a known point (e.g. `["CD \OWDBG", "SERSERV -TR=STD"]`, `wait_text="Press 'q'"`: the last command is
   only typed when `wait_text` is given). Serial peers and cables stay attached (same pty path, TCP

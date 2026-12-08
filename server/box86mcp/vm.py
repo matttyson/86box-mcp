@@ -631,6 +631,33 @@ class VM:
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    def handoff(self) -> int:
+        """Give the running machine to a person: release it to real time, tell the guard to stop
+        tying 86Box to this process, and disconnect. 86Box carries on in its window until they close
+        it; the guard then puts 86box.cfg back (unless keep_config) and exits. Returns 86Box's guard
+        pid. Needs a window: a headless 86Box can't be used by anyone."""
+        if not self.running():
+            raise RuntimeError("no VM running")
+        if not self.windowed:
+            raise RuntimeError("this VM has no window, so nobody could use it: start it with window=True "
+                               "(vm_start(window=True)), or use vm_stop")
+        self._stop_puller()
+        if self.gdb is not None:
+            if self.gdb_stopped:
+                self.gdb.cont()  # a stopped CPU would leave the person a frozen machine
+                self.gdb_stopped = False
+            self.gdb.close()
+            self.gdb = None
+        self.let_cpu_run()
+        self.auto.fast_forward(False)
+        self.auto.release()
+        self.proc.stdin.write(b"detach")
+        self.proc.stdin.flush()
+        self.proc.stdin.close()
+        self.auto.close()
+        pid, self.proc = self.proc.pid, None     # it's theirs now: running() is False for us
+        return pid
+
     def _stop_puller(self) -> None:
         """End a sound recording's pull thread (record_stop wasn't called)."""
         puller = getattr(self, "puller", None)

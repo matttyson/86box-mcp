@@ -10,6 +10,9 @@ this, a controller that died without calling VM.stop() left 86Box, and its conta
 The guard exits with the command's exit status. SIGTERM and SIGINT sent to the guard are passed on
 to the command, and the guard keeps waiting, so whoever signalled it still sees the command finish.
 
+The controller can write "detach" on stdin: from then on the guard no longer stops the command when
+the controller goes (a VM handed over to a person, who closes it when they're done).
+
 --restore ORIG CFG: once the command has exited, for whatever reason, copy ORIG over CFG and delete
 ORIG (86Box rewrites its VM's 86box.cfg on exit; this puts back the file as it was before the run).
 
@@ -56,9 +59,12 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGINT, forward)
 
     def watch_controller():
+        got = b""
         try:
-            while os.read(0, 4096):
-                pass
+            while data := os.read(0, 4096):
+                got = (got + data)[-64:]
+                if b"detach" in got:
+                    return      # handed over: the command now lives on without the controller
         except OSError:
             pass
         # EOF: the controller has gone.

@@ -424,6 +424,7 @@ def vm_start(vm_dir: str | None = None, held: bool = True, window: bool | None =
     (vm_stop, the guest powering off, the window closed, this server gone): the edits vm_start makes
     (uuid, serial ports, the debugger's port) and 86Box's own rewrite (mounted media, image history,
     settings changed in the window) are undone. keep_config=True keeps them.
+    vm_handoff gives a running VM to a person, in its window.
     """
     global _vm, _held, _last_dir
     if group is not None:
@@ -444,8 +445,15 @@ def vm_start(vm_dir: str | None = None, held: bool = True, window: bool | None =
     _remember_vm_dir(_vm.vm_dir)
     extras = (", windowed" if _vm.windowed else "") + (f", debugger on port {_vm.gdb_port}" if debugger else "")
     return (f"86Box {status.get('version')} ({_vm.binary}) running from {vm_dir} "
-            f"({'held' if held else 'real-time'}{extras}). Log: {_vm.log_path}")
+            f"({'held' if held else 'real-time'}{extras}). Log: {_vm.log_path}{_held_window_note(_vm, held)}")
 
+
+def _held_window_note(v, held: bool) -> str:
+    """For a held VM with a window: a person typing or clicking in it sees nothing happen."""
+    if not (held and getattr(v, "windowed", False)):
+        return ""
+    return ("\nNote: the machine is held, so it only runs inside tool calls: keys and clicks a person "
+            "gives the window wait until then. release lets them use it; vm_handoff hands it over.")
 
 
 @tool()
@@ -511,6 +519,31 @@ def vm_stop(power_off: bool = True, soft: bool = False, timeout_s: int = 60) -> 
         return "powered off the attached VM (86Box exited)"
     _vm.stop()
     return "stopped"
+
+
+@tool()
+def vm_handoff() -> str:
+    """Give the running VM to a person, in its 86Box window, instead of stopping it.
+
+    It is released to real time (fast forward off) and this server lets go of it: 86Box keeps
+    running after the server exits or reconnects, until the person closes its window. Then its
+    86box.cfg is put back as it was before vm_start (unless that had keep_config=True). Needs a VM
+    started here with window=True; for one joined with vm_attach, use vm_stop(power_off=False).
+    """
+    global _held
+    from .vm import AttachedVM
+
+    if _vm is None or not _vm.running():
+        return "no VM running"
+    if isinstance(_vm, AttachedVM):
+        raise ValueError("an attached VM isn't this server's to hand over: vm_stop(power_off=False) disconnects")
+    _detach_serial(_current)
+    vm_dir, restore = _vm.vm_dir, _vm.restore_config
+    pid = _vm.handoff()
+    _held = False
+    after = ("its 86box.cfg is put back as it was" if restore else "its 86box.cfg keeps this run's changes")
+    return (f"handed over: {vm_dir} runs in real time in its window (guard pid {pid}), no longer controlled "
+            f"here. When the window is closed, {after}.")
 
 
 @tool()
@@ -1304,7 +1337,8 @@ def hold() -> str:
     """Freeze emulated time between tool calls (turn-based mode)."""
     global _held
     _held = True
-    return _time_note(vm().auto.hold())
+    v = vm()
+    return _time_note(v.auto.hold()) + _held_window_note(v, True)
 
 
 @tool()

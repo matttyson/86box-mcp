@@ -45,6 +45,20 @@ def test_guard_without_restore_leaves_config(tmp_path):
     assert cfg.read_text() == "changed by the run\n" and orig.exists()
 
 
+def test_guard_detach_outlives_controller(tmp_path):
+    flag = tmp_path / "done"
+    cfg, orig, g = _guard(tmp_path, [sys.executable, "-c",
+                                     f"import time, pathlib; time.sleep(1.5); pathlib.Path({str(flag)!r}).touch()"])
+    g.stdin.write(b"detach")
+    g.stdin.flush()
+    g.stdin.close()                       # handed over: the command must carry on
+    time.sleep(0.5)
+    assert g.poll() is None
+    g.wait(15)
+    assert flag.exists(), "the command was stopped although the guard was detached"
+    assert cfg.read_text() == "original\n" and not orig.exists()
+
+
 @pytest.fixture
 def vmdir(tmp_path):
     d = tmp_path / "vm"
@@ -98,3 +112,30 @@ def test_keep_config(tmp_path):
     assert "serial2_device = automation" in (d / "86box.cfg").read_text()
     assert not (d / ORIG_CFG_NAME).exists()
 
+
+def test_handoff(tmp_path):
+    d, before, v = _boot(tmp_path)
+    with pytest.raises(RuntimeError, match="no window"):
+        v.handoff()
+    v.windowed = True                    # (headless here; handoff only needs someone able to see it)
+    proc = v.proc
+    pid = v.handoff()
+    assert not v.running()
+    time.sleep(1)
+    assert proc.poll() is None, "86Box stopped when it was handed over"
+    # The person closes it. (86Box ignores SIGTERM, so end it here the hard way: the guard's own
+    # child, 86Box, killed; the guard then restores the config and exits.)
+    children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+    for child in children:
+        os.kill(int(child), 9)
+    proc.wait(20)
+    assert (d / "86box.cfg").read_bytes() == before
+    assert not (d / ORIG_CFG_NAME).exists()
+
+
+def test_held_window_note():
+    from types import SimpleNamespace
+    from box86mcp.server import _held_window_note
+    assert "vm_handoff" in _held_window_note(SimpleNamespace(windowed=True), held=True)
+    assert _held_window_note(SimpleNamespace(windowed=True), held=False) == ""
+    assert _held_window_note(SimpleNamespace(windowed=False), held=True) == ""
