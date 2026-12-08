@@ -1411,8 +1411,32 @@ def _scaled_note(info: dict, max_width: int) -> str:
 
 @tool()
 def screen_text() -> str:
-    """The text-mode screen as plain text (CP437 decoded), with video mode and cursor position."""
-    return vm().auto.text().render()
+    """The text-mode screen as plain text (CP437 decoded), with video mode and cursor position.
+    In a graphics mode it fails, saying which mode the screen is in."""
+    v = vm()
+    try:
+        return v.auto.text().render()
+    except AutomationError as e:
+        if "not a text mode" not in str(e):
+            raise
+        raise AutomationError(_graphics_note(v)) from e
+
+
+def _graphics_note(v: VM) -> str:
+    """Why the text tools see nothing: the screen is in a graphics mode, and which."""
+    st = v.auto.status()
+    mode = st.get("bios_mode")
+    what = f"BIOS mode {mode:02X}h, " if isinstance(mode, int) else ""
+    return (f"the screen is in a graphics mode ({what}{st.get('w')}x{st.get('h')}), which the text tools "
+            "can't read: use screenshot to see it, or wait_for_screen to wait for it to change")
+
+
+def _in_graphics(v: VM) -> bool:
+    try:
+        v.auto.text()
+        return False
+    except AutomationError as e:
+        return "not a text mode" in str(e)
 
 
 # Input ---------------------------------------------------------------------
@@ -1891,10 +1915,15 @@ def act(hold_keys: list[str] | None = None, ms: int = 150, mouse_dx: int = 0, mo
 
 @tool()
 def wait_for_text(text: str, timeout_ms: int = 10000) -> str:
-    """Run until text appears on one row of the text-mode screen, or timeout_ms of emulated time passes."""
-    a = vm().auto
+    """Run until text appears on one row of the text-mode screen, or timeout_ms of emulated time passes.
+    Text-mode screens only: a timeout says so when the screen is in a graphics mode."""
+    v = vm()
+    a = v.auto
     r = _wait(lambda t: a.wait_text(text, t), timeout_ms)
-    return ("found" if r.get("matched") else "TIMED OUT") + f"; {_time_note(r)}"
+    if r.get("matched"):
+        return f"found; {_time_note(r)}"
+    note = f"; {_graphics_note(v)}" if _in_graphics(v) else ""
+    return f"TIMED OUT; {_time_note(r)}{note}"
 
 
 _TEXT_MODES = (0, 1, 2, 3, 7)
