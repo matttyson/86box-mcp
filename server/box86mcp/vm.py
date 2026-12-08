@@ -318,6 +318,52 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _vm_dir_users(vm_dir: Path, proc: Path = Path("/proc")) -> list[tuple[int, str]]:
+    """Other 86Box processes that have this VM folder open: (pid, command line). Two emulators
+    on one VM would both write its disk images and corrupt them. A process counts if its command
+    line names the folder (-P/--vmpath, as the VM manager starts it) or it holds a file in it open.
+    Only on systems with /proc (Linux); elsewhere, and for other users' processes, nothing is found."""
+    if not proc.is_dir():
+        return []
+    want = vm_dir.resolve()
+    found = []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            argv = [a.decode(errors="replace") for a in (entry / "cmdline").read_bytes().split(b"\0") if a]
+        except OSError:
+            continue
+        if not argv or "86box" not in Path(argv[0]).name.lower():
+            continue
+        try:
+            cwd = Path(os.readlink(entry / "cwd"))
+        except OSError:
+            cwd = Path("/")
+        named = []
+        for i, a in enumerate(argv):
+            if a in ("-P", "--vmpath") and i + 1 < len(argv):
+                named.append(argv[i + 1])
+            elif a.startswith("--vmpath="):
+                named.append(a.split("=", 1)[1])
+        hit = any((cwd / p).resolve() == want for p in named)
+        if not hit:
+            try:
+                for fd in (entry / "fd").iterdir():
+                    try:
+                        target = Path(os.readlink(fd))
+                    except OSError:
+                        continue
+                    if target.is_absolute() and target.is_relative_to(want):
+                        hit = True
+                        break
+            except OSError:
+                pass
+        if hit:
+            found.append((int(entry.name), " ".join(argv)))
+    return found
+
+
 def _tool(name: str) -> str:
     found = shutil.which(name) or (MTOOLS_DIR and shutil.which(name, path=MTOOLS_DIR))
     if not found:
@@ -385,6 +431,13 @@ class VM:
             raise FileNotFoundError(f"{self.vm_dir}/86box.cfg not found")
         if not self.binary.exists():
             raise FileNotFoundError(f"86Box binary {self.binary} not found (set BOX86_BINARY)")
+        users = _vm_dir_users(self.vm_dir)
+        if users:
+            listed = "; ".join(f"pid {pid}: {cmd}" for pid, cmd in users)
+            raise RuntimeError(
+                f"{self.vm_dir} is already open in another 86Box ({listed}). Starting it again would "
+                "have two emulators writing its disks. Close that 86Box first, or, if it was started "
+                "with --automation, connect to it with vm_attach.")
         # A uuid that doesn't match the folder (a copied or moved VM) makes 86Box ask, before it
         # starts the machine, whether the VM was moved or copied; headless, that is a silent hang.
         # Without one, 86Box makes a new one and doesn't ask.
