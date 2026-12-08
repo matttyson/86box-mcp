@@ -398,7 +398,7 @@ def _default_vm_dir() -> str:
 @tool()
 def vm_start(vm_dir: str | None = None, held: bool = True, window: bool | None = None, com1_log: bool = False,
              debugger: bool = False, binary: str | None = None, group: str | None = None,
-             serial: list[int] | None = None) -> str:
+             serial: list[int] | None = None, keep_config: bool = False) -> str:
     """Boot the 86Box machine whose 86box.cfg lives in vm_dir. Without vm_dir: the VM this session
     last created or started, else $BOX86_VM_DIR, else the last VM started by any session.
 
@@ -420,6 +420,10 @@ def vm_start(vm_dir: str | None = None, held: bool = True, window: bool | None =
     bisect builds: vm_start(binary=A), measure, vm_stop, then binary=B.
     group: the lockstep group (see vm_group); by default the VM's earlier one, else "default", so
     VMs started together step together.
+    keep_config: the VM's 86box.cfg is put back as it was when 86Box exits, however it exits
+    (vm_stop, the guest powering off, the window closed, this server gone): the edits vm_start makes
+    (uuid, serial ports, the debugger's port) and 86Box's own rewrite (mounted media, image history,
+    settings changed in the window) are undone. keep_config=True keeps them.
     """
     global _vm, _held, _last_dir
     if group is not None:
@@ -433,13 +437,15 @@ def vm_start(vm_dir: str | None = None, held: bool = True, window: bool | None =
         _binary = _find_binary(binary)
     _vm = VM(vm_dir, binary=_binary) if _binary else VM(vm_dir)
     _detach_serial(_current)
-    status = _vm.start(held=held, window=window, com1_log=com1_log, debugger=debugger, serial_ports=serial)
+    status = _vm.start(held=held, window=window, com1_log=com1_log, debugger=debugger, serial_ports=serial,
+                       keep_config=keep_config)
     _held = held
     _last_dir = _vm.vm_dir
     _remember_vm_dir(_vm.vm_dir)
     extras = (", windowed" if _vm.windowed else "") + (f", debugger on port {_vm.gdb_port}" if debugger else "")
     return (f"86Box {status.get('version')} ({_vm.binary}) running from {vm_dir} "
             f"({'held' if held else 'real-time'}{extras}). Log: {_vm.log_path}")
+
 
 
 @tool()
@@ -543,6 +549,7 @@ def vm_restart(commands: list[str] | None = None, wait_text: str | None = None, 
         if isinstance(v, AttachedVM):
             raise ValueError("relaunch needs a VM this server started; reset (the default) works on attached ones")
         opts = dict(held=True, window=v.windowed, debugger=v.gdb is not None,
+                    keep_config=not v.restore_config,
                     serial_ports=sorted(v.serial_ports), com1_log=1 in v.serial_logs and 1 not in v.serial_ports)
         for k in peers:
             del _serial_peers[k]         # kept open: they move to the new process

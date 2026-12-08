@@ -17,6 +17,7 @@ import contextlib
 import hashlib
 
 from .gdbrsp import Gdb, describe_stop
+from . import guard as guard_mod
 from .guard import GRACE_S as GUARD_GRACE_S
 from .protocol import SUPPORTED_PROTOCOLS, Automation, AutomationError
 
@@ -318,6 +319,10 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+# Where VM.start keeps the VM's 86box.cfg from before the run, for the guard to put back.
+ORIG_CFG_NAME = "86box.cfg.box86mcp-orig"
+
+
 def _vm_dir_users(vm_dir: Path, proc: Path = Path("/proc")) -> list[tuple[int, str]]:
     """Other 86Box processes that have this VM folder open: (pid, command line). Two emulators
     on one VM would both write its disk images and corrupt them. A process counts if its command
@@ -418,7 +423,8 @@ class VM:
         self.bp_disabled: set[tuple[int, str, int]] = set()   # kept with their options, not in the stub
 
     def start(self, held: bool = True, window: bool | None = None, extra_args: list[str] | None = None,
-              com1_log: bool = False, debugger: bool = False, serial_ports: list[int] | None = None) -> dict:
+              com1_log: bool = False, debugger: bool = False, serial_ports: list[int] | None = None,
+              keep_config: bool = False) -> dict:
         """Launch 86Box. window=True shows the normal 86Box window (outside Windows: on Wayland if
         there is a compositor, falling back to $DISPLAY; see _window_platform); the default, None,
         shows it on Windows and runs headless elsewhere (BOX86_WINDOW=1 or 0 sets it).
@@ -426,7 +432,9 @@ class VM:
         byte-for-byte reproducible). debugger=True attaches to 86Box's GDB stub, for breakpoints,
         instruction steps and port I/O (86Box built with -D GDBSTUB=ON); see self.gdb. serial_ports:
         COM ports to give the automation backend (both directions over the automation socket; needs
-        an 86Box with it), e.g. [1]; COM1 there takes precedence over com1_log."""
+        an 86Box with it), e.g. [1]; COM1 there takes precedence over com1_log.
+        86box.cfg is put back as it was when 86Box exits, however that happens (keep_config=True: keep
+        the run's changes, ours and 86Box's)."""
         if not (self.vm_dir / "86box.cfg").exists():
             raise FileNotFoundError(f"{self.vm_dir}/86box.cfg not found")
         if not self.binary.exists():
@@ -438,65 +446,83 @@ class VM:
                 f"{self.vm_dir} is already open in another 86Box ({listed}). Starting it again would "
                 "have two emulators writing its disks. Close that 86Box first, or, if it was started "
                 "with --automation, connect to it with vm_attach.")
-        # A uuid that doesn't match the folder (a copied or moved VM) makes 86Box ask, before it
-        # starts the machine, whether the VM was moved or copied; headless, that is a silent hang.
-        # Without one, 86Box makes a new one and doesn't ask.
-        cfg = self.vm_dir / "86box.cfg"
-        lines = cfg.read_text().splitlines()
-        kept = _move_time_sync([l for l in lines if l.split("=", 1)[0].strip() != "uuid"])
-        if kept != lines:
-            _rewrite_cfg(cfg, kept)
-        if debugger:
-            # Every 86Box stub listens on 12345 unless told otherwise; give this one its own port.
+        # The run's changes to 86box.cfg (ours below, and 86Box's own rewrite when it exits: media,
+        # image history) are undone when 86Box exits, by the guard, from a copy saved here. A copy
+        # still here now is from a run whose guard was killed too: it is the real original.
+        orig = self.vm_dir / ORIG_CFG_NAME
+        if orig.exists():
+            shutil.copyfile(orig, self.vm_dir / "86box.cfg")
+            orig.unlink()
+        self.restore_config = not keep_config
+        if self.restore_config:
+            shutil.copyfile(self.vm_dir / "86box.cfg", orig)
+        try:
+            # A uuid that doesn't match the folder (a copied or moved VM) makes 86Box ask, before it
+            # starts the machine, whether the VM was moved or copied; headless, that is a silent hang.
+            # Without one, 86Box makes a new one and doesn't ask.
             cfg = self.vm_dir / "86box.cfg"
-            _rewrite_cfg(cfg, _ini_set(cfg.read_text().splitlines(), "General", "gdbstub_port", str(_free_port())))
-        self.serial_ports = {}
-        for port in serial_ports or []:
-            if not configure_serial_automation(self.vm_dir, port):
-                raise ValueError(f"COM{port} already has a device in {self.vm_dir}/86box.cfg")
-        if 1 in (serial_ports or []):
-            com1_log = False
-        log = configure_serial_capture(self.vm_dir, 1) if com1_log else None
-        if log:
-            self.serial_logs[1] = log
-            self.serial_offsets[1] = 0
-        # 86Box rewrites its global settings file at every start: give it one of its own, so a run
-        # leaves the user's alone, with the confirmations off (86Box only reads them from there;
-        # headless, they'd be dialogs nobody sees).
-        global_cfg = self.run_dir / "86box_global.cfg"
-        global_cfg.write_text("[Emulator]\nconfirm_exit = 0\nconfirm_reset = 0\nconfirm_save = 0\n")
-        args = [str(self.binary), "-P", str(self.vm_dir), "-O", str(global_cfg), "-N", "--automation", self.endpoint]
-        if self.roms:
-            args += ["-R", str(self.roms)]
-        if self.token_file:
-            args += ["--automation-token-file", self.token_file]
-        elif self.transport == "tcp":
-            args.append("--automation-insecure")
-        if held:
-            args.append("--automation-hold")
-        args += extra_args or []
-        env = dict(os.environ)
-        if window is None:
-            default = os.environ.get("BOX86_WINDOW", "")
-            window = default == "1" if default in ("0", "1") else os.name == "nt"
-        self.windowed = window
-        if window and os.name == "nt":
-            env.pop("QT_QPA_PLATFORM", None)   # Windows: Qt's native platform shows the window
-        elif window:
-            env["QT_QPA_PLATFORM"] = _window_platform(env)
-        else:
-            env["QT_QPA_PLATFORM"] = "offscreen"
-        log = open(self.log_path, "wb")
-        # Through guard.py, which stops 86Box if this process dies without calling stop(): it holds
-        # the read end of the stdin pipe, and only we hold the write end.
-        guard = [sys.executable, str(Path(__file__).with_name("guard.py"))]
-        if window and os.name == "nt":
-            guard.append("--no-activate")   # show the window, but leave the focus where the user has it
-        self._mem_bytes = None
-        self.proc = subprocess.Popen(guard + args, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
-                                     env=env, start_new_session=True,
-                                     # Windows: its own process group, so a console Ctrl+C doesn't reach it.
-                                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+            lines = cfg.read_text().splitlines()
+            kept = _move_time_sync([l for l in lines if l.split("=", 1)[0].strip() != "uuid"])
+            if kept != lines:
+                _rewrite_cfg(cfg, kept)
+            if debugger:
+                # Every 86Box stub listens on 12345 unless told otherwise; give this one its own port.
+                cfg = self.vm_dir / "86box.cfg"
+                _rewrite_cfg(cfg, _ini_set(cfg.read_text().splitlines(), "General", "gdbstub_port", str(_free_port())))
+            self.serial_ports = {}
+            for port in serial_ports or []:
+                if not configure_serial_automation(self.vm_dir, port):
+                    raise ValueError(f"COM{port} already has a device in {self.vm_dir}/86box.cfg")
+            if 1 in (serial_ports or []):
+                com1_log = False
+            log = configure_serial_capture(self.vm_dir, 1) if com1_log else None
+            if log:
+                self.serial_logs[1] = log
+                self.serial_offsets[1] = 0
+            # 86Box rewrites its global settings file at every start: give it one of its own, so a run
+            # leaves the user's alone, with the confirmations off (86Box only reads them from there;
+            # headless, they'd be dialogs nobody sees).
+            global_cfg = self.run_dir / "86box_global.cfg"
+            global_cfg.write_text("[Emulator]\nconfirm_exit = 0\nconfirm_reset = 0\nconfirm_save = 0\n")
+            args = [str(self.binary), "-P", str(self.vm_dir), "-O", str(global_cfg), "-N", "--automation", self.endpoint]
+            if self.roms:
+                args += ["-R", str(self.roms)]
+            if self.token_file:
+                args += ["--automation-token-file", self.token_file]
+            elif self.transport == "tcp":
+                args.append("--automation-insecure")
+            if held:
+                args.append("--automation-hold")
+            args += extra_args or []
+            env = dict(os.environ)
+            if window is None:
+                default = os.environ.get("BOX86_WINDOW", "")
+                window = default == "1" if default in ("0", "1") else os.name == "nt"
+            self.windowed = window
+            if window and os.name == "nt":
+                env.pop("QT_QPA_PLATFORM", None)   # Windows: Qt's native platform shows the window
+            elif window:
+                env["QT_QPA_PLATFORM"] = _window_platform(env)
+            else:
+                env["QT_QPA_PLATFORM"] = "offscreen"
+            log = open(self.log_path, "wb")
+            # Through guard.py, which stops 86Box if this process dies without calling stop(): it holds
+            # the read end of the stdin pipe, and only we hold the write end.
+            guard = [sys.executable, str(Path(__file__).with_name("guard.py"))]
+            if self.restore_config:
+                guard += ["--restore", str(self.vm_dir / ORIG_CFG_NAME), str(self.vm_dir / "86box.cfg")]
+            if window and os.name == "nt":
+                guard.append("--no-activate")   # show the window, but leave the focus where the user has it
+            self._mem_bytes = None
+            self.proc = subprocess.Popen(guard + args, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+                                         env=env, start_new_session=True,
+                                         # Windows: its own process group, so a console Ctrl+C doesn't reach it.
+                                         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+        except BaseException:
+            # 86Box never started, so no guard will put the config back: do it now.
+            if self.restore_config:
+                guard_mod.restore_cfg(str(orig), str(self.vm_dir / "86box.cfg"))
+            raise
         log.close()
         try:
             self.auto.connect(wait=60)

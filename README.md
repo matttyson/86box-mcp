@@ -454,6 +454,7 @@ These work with any guest OS:
 | Tool | What it does |
 |---|---|
 | `vm_create`, `vm_start`, `vm_stop`, `vm_status`, `vm_info` | New VM with a blank disk (512 MB CompactFlash geometry by default), as a 486DX2-66 or a copy of any `86box.cfg` you pass as `config`, with an optional saved CMOS (`nvr`); boot (held by default; `window=True` to watch; without `vm_dir`, the last VM started, or `$BOX86_VM_DIR`); power off, or press the power button and let the guest shut down (`soft=True`); status; machine, CPU, RAM, media, speed and reset counts (a triple fault shows up there) |
+| `vm_start(keep_config=)` | Every run puts the VM's `86box.cfg` back as it was when 86Box exits (`vm_start(keep_config=True)` keeps the run's changes) |
 | `vm_restart` | Reboot a stuck guest (hard reset, or `relaunch=True` for a new 86Box process) and run DOS commands back to a known point, ending on a prompt or on `wait_text`; serial peers and links stay attached, with the same pty path, TCP port, trace and log |
 | `hold`, `release`, `step(ms)`, `fast_forward` | Freeze time, run in real time, or run exactly *ms* of emulated time; `fast_forward(True)` lets a released machine run as fast as the host allows |
 | `measure_speed(seconds, paced)` | Emulated seconds per wall second: paced (does it keep up with real time?) or unpaced (throughput, to compare 86Box builds, each started with `vm_start(binary=...)`) |
