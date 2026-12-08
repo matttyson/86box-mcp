@@ -1837,8 +1837,12 @@ _TEXT_MODES = (0, 1, 2, 3, 7)
 def _screen_key(v: VM, region: list[int] | None, ignore_rows: list[int] | None, chars_only: bool):
     """What wait_for_screen compares: the text cells (and colours) in text modes, else the pixels
     of the frame, cut to region and without ignore_rows. Returns (key, text screen or None)."""
-    t = v.auto.text()
-    if t.mode in _TEXT_MODES or t.mode > 0x13 and t.cols and t.lines and any(l.strip() for l in t.lines):
+    try:
+        t = v.auto.text()
+    except AutomationError:
+        t = None    # 86Box answers "not a text mode" in graphics modes: compare the frame
+    if t is not None and (t.mode in _TEXT_MODES
+                          or t.mode > 0x13 and t.cols and t.lines and any(l.strip() for l in t.lines)):
         top, left, bottom, right = region or (0, 0, t.rows - 1, t.cols - 1)
         skip = set(ignore_rows or ())
         rows = []
