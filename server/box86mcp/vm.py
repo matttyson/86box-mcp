@@ -377,6 +377,15 @@ def _tool(name: str) -> str:
     return found
 
 
+def mtools_run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    """Run an mtools command. mtools asks its questions ("File exists, overwrite (y/n) ?") on
+    /dev/tty before it tries stdin, so run from an MCP server with a terminal it would read the
+    person's keyboard, or the server's JSON-RPC pipe. With no controlling terminal (a new session)
+    and stdin from /dev/null, any question is answered "no" at once; the options passed (-o, -n,
+    -D) say what to do instead."""
+    return subprocess.run(cmd, env=MTOOLS_ENV, stdin=subprocess.DEVNULL, start_new_session=True, **kw)
+
+
 class VM:
     """One running 86Box process with an automation connection."""
 
@@ -792,12 +801,12 @@ class VM:
         img = self.run_dir / f"transfer{self._media_seq}.img"
         with open(img, "wb") as f:
             f.truncate(1474560)
-        subprocess.run([_tool("mformat"), "-i", str(img), "-f", "1440", "-N", VOLUME_SERIAL, "::"],
-                       check=True, capture_output=True, env=MTOOLS_ENV)
+        mtools_run([_tool("mformat"), "-i", str(img), "-f", "1440", "-N", VOLUME_SERIAL, "::"],
+                       check=True, capture_output=True)
         for src in files:
             src = Path(src).expanduser()
             cmd = [_tool("mcopy"), "-i", str(img), "-s", "-o", "-m", str(src), "::"]
-            r = subprocess.run(cmd, capture_output=True, text=True, env=MTOOLS_ENV)
+            r = mtools_run(cmd, capture_output=True, text=True)
             if r.returncode:
                 raise RuntimeError(f"mcopy {src} failed: {r.stderr.strip()} (floppy holds 1.44 MB)")
         return img

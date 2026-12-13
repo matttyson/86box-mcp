@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .vm import FIXED_MTIME, MTOOLS_ENV, VOLUME_SERIAL, _tool
+from .vm import FIXED_MTIME, VOLUME_SERIAL, _tool, mtools_run
 
 SECTOR = 512
 
@@ -71,9 +71,9 @@ def make_dos_disk(dest: str | os.PathLike, base_img: str | os.PathLike,
         vbr_file = Path(tmp) / "vbr.bin"
         vbr_file.write_bytes(vbr)
         part = f"{dest}@@{start * SECTOR}"
-        subprocess.run([_tool("mformat"), "-i", part, "-B", str(vbr_file), "-T", str(size), "-h", str(heads),
+        mtools_run([_tool("mformat"), "-i", part, "-B", str(vbr_file), "-T", str(size), "-h", str(heads),
                         "-s", str(spt), "-H", str(start), "-r", "32", "-N", VOLUME_SERIAL, "::"],
-                       check=True, capture_output=True, env=MTOOLS_ENV)
+                       check=True, capture_output=True)
 
         # IO.SYS and MSDOS.SYS must be the first two root entries and IO.SYS must
         # start at the first data cluster, so copy them first, onto an empty disk.
@@ -82,12 +82,12 @@ def make_dos_disk(dest: str | os.PathLike, base_img: str | os.PathLike,
             local = Path(tmp) / name
             # -m both ways: the files keep the base image's dates rather than today's. The target is
             # a bare name in cwd: mtools takes a Windows path's "F:" for one of its own drives.
-            subprocess.run([_tool("mcopy"), "-m", "-i", base, f"::{name}", name], check=True,
-                           capture_output=True, env=MTOOLS_ENV, cwd=tmp)
-            subprocess.run([_tool("mcopy"), "-m", "-i", part, str(local), f"::{name}"], check=True,
-                           capture_output=True, env=MTOOLS_ENV)
-        subprocess.run([_tool("mattrib"), "-i", part, "+h", "+s", "+r", "::IO.SYS", "::MSDOS.SYS"],
-                       check=True, capture_output=True, env=MTOOLS_ENV)
+            mtools_run([_tool("mcopy"), "-m", "-i", base, f"::{name}", name], check=True,
+                           capture_output=True, cwd=tmp)
+            mtools_run([_tool("mcopy"), "-m", "-i", part, str(local), f"::{name}"], check=True,
+                           capture_output=True)
+        mtools_run([_tool("mattrib"), "-i", part, "+h", "+s", "+r", "::IO.SYS", "::MSDOS.SYS"],
+                       check=True, capture_output=True)
     return dest
 
 
@@ -101,12 +101,12 @@ def put_files(img: str | os.PathLike, files: list[str | os.PathLike], dest_dir: 
     target = "::" + dest_dir.replace("\\", "/").strip("/")
     if target != "::":
         # mmd fails if it exists; that is fine.
-        subprocess.run([_tool("mmd"), "-D", "s", "-i", part, target], capture_output=True, env=MTOOLS_ENV)
+        mtools_run([_tool("mmd"), "-D", "s", "-i", part, target], capture_output=True)
     copied = []
     for src in files:
         src = Path(src).expanduser()
-        r = subprocess.run([_tool("mcopy"), "-i", part, "-s", "-o", "-m", str(src), target + "/"],
-                           capture_output=True, text=True, env=MTOOLS_ENV)
+        r = mtools_run([_tool("mcopy"), "-i", part, "-s", "-o", "-m", str(src), target + "/"],
+                           capture_output=True, text=True)
         if r.returncode:
             raise RuntimeError(f"mcopy {src} failed: {r.stderr.strip()}")
         copied.append(src.name.upper())
@@ -123,8 +123,9 @@ def get_files(img: str | os.PathLike, dos_paths: list[str], dest_dir: str | os.P
     copied: list[str] = []
     for p in dos_paths:
         src = "::/" + p.replace("\\", "/").lstrip("/").removeprefix("C:").removeprefix("c:").lstrip("/")
-        r = subprocess.run([_tool("mcopy"), "-i", part, "-s", "-o", "-m", "-v", src, str(dest) + "/"],
-                           capture_output=True, text=True, env=MTOOLS_ENV)
+        # -n: overwrite host files without asking (-o only covers files on the DOS side)
+        r = mtools_run([_tool("mcopy"), "-i", part, "-s", "-n", "-o", "-m", "-v", src, str(dest) + "/"],
+                           capture_output=True, text=True)
         names = [l.removeprefix("Copying ").strip() for l in (r.stdout + r.stderr).splitlines()
                  if l.startswith("Copying ")]
         if r.returncode and not names:
@@ -141,6 +142,6 @@ def write_text(img: str | os.PathLike, dos_path: str, text: str) -> None:
         local.write_bytes(text.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii"))
         os.utime(local, (FIXED_MTIME, FIXED_MTIME))
         part = f"{img}@@{partition_offset(img)}"
-        subprocess.run([_tool("mcopy"), "-i", part, "-o", "-m", str(local), "::" + dos_path.replace("\\", "/")],
-                       check=True, capture_output=True, env=MTOOLS_ENV)
+        mtools_run([_tool("mcopy"), "-i", part, "-o", "-m", str(local), "::" + dos_path.replace("\\", "/")],
+                       check=True, capture_output=True)
 
